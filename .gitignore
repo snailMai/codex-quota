@@ -1,0 +1,14 @@
+.tmp/
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+!.env.*.example
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+!.codex-plugin/
+.codex/
+.agents/local/
