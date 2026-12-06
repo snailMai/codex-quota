@@ -6,7 +6,7 @@
 
 ## 使用
 
-1. 在 GitHub Releases 下载 `codex-quota-v1.0.0-windows-x64.zip`，解压整个 ZIP。公开下载包可显示百分比。要使用这里的重置时间改动，请从下方的源码构建。
+1. 在 [GitHub Releases](https://github.com/snailMai/codex-quota/releases/latest) 下载 Windows x64 ZIP，解压整个文件包。
 2. 打开已登录的 Codex 桌面端，让输入框可见。
 3. 双击 `launch.cmd`。请保留旁边的 `dist` 目录。
 
