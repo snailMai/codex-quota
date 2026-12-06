@@ -8,7 +8,7 @@
 
 ### 下载安装
 
-1. 下载并解压 [macOS arm64 ZIP](https://github.com/snailMai/codex-quota/releases/download/v1.1.0/codex-quota-v1.1.0-macos-arm64.zip)，将 `Codex Quota.app` 移到「应用程序」。
+1. 下载并打开 [macOS arm64 DMG](https://github.com/snailMai/codex-quota/releases/download/v1.1.0/codex-quota-v1.1.0-macos-arm64.dmg)，将 `Codex Quota.app` 拖到窗口里的「应用程序」。
 2. 打开应用。下载包使用临时签名，尚未通过 Apple 公证。若 macOS 提示无法验证请核对发布来源和 SHA-256，再按 [Apple 的打开步骤](https://support.apple.com/zh-cn/102445) 操作。
 3. 保持 Codex 桌面端运行。额度条每 5 秒检查本机额度记录，弹层关闭时也会更新。切回 Codex 主会话，模型按钮左侧单行显示两档额度和重置时间。切到其他应用或空间不足时，浮条隐藏，菜单栏仍可查看读数。
 4. 如需自动定位或读取打开的额度弹层，可从菜单栏选择「启用屏幕读取…」。如果系统要求重启应用，选择「退出并重新打开」。
