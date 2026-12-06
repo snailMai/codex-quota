@@ -7,5 +7,6 @@ trap 'rm -rf "$stage"' EXIT
 swiftc -enable-bare-slash-regex macos/Quota.swift macos/OCRProcess.swift macos/PopupQuota.swift \
     macos/FooterPlacement.swift macos/ocr/main.swift -o "$stage/CodexQuotaOCR"
 swiftc -enable-bare-slash-regex macos/Quota.swift macos/SessionQuota.swift macos/PopupQuota.swift \
-    macos/FooterPlacement.swift macos/CaptureSchedule.swift macos/OCRProcess.swift macos/tests/main.swift -o "$stage/test"
+    macos/FooterPlacement.swift macos/CaptureSchedule.swift macos/OCRProcess.swift macos/DesktopReader.swift \
+    macos/tests/main.swift -o "$stage/test"
 QUOTA_TEST_DIR="$stage" "$stage/test" "$@"

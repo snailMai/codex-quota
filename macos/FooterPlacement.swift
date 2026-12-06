@@ -10,9 +10,9 @@ enum FooterPlacement {
         try locate(in: image, region: region, size: size).frame
     }
 
-    static func locate(in image: CGImage, region: CGRect, size: CGSize) throws -> FooterResult {
+    static func locate(in image: CGImage, region: CGRect, size: CGSize, fast: Bool = false) throws -> FooterResult {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        request.recognitionLevel = fast ? .fast : .accurate
         request.recognitionLanguages = ["en-US"]
         request.usesLanguageCorrection = false
         try VNImageRequestHandler(cgImage: image).perform([request])

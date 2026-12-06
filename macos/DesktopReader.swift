@@ -15,6 +15,7 @@ struct DesktopSnapshot {
 final class DesktopReader {
     private let system = AXUIElementCreateSystemWide()
     private static let modelName = /(?i)^(?:gpt[- ]?[0-9]+(?:\.[0-9]+)*|[0-9]+\.[0-9]+)(?:[ -]+[a-z][a-z0-9-]*)*$/
+    private static let modelButtonRoles = [kAXButtonRole, kAXPopUpButtonRole, kAXMenuButtonRole]
     private static let usageNames = ["usage", "用量", "使用量", "用量限制", "使用情况", "使用情況"]
     private static let contextPrefixes = ["context usage:", "上下文用量：", "上下文使用情况：", "上下文使用情況：", "情境使用量："]
     private let labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
@@ -70,10 +71,10 @@ final class DesktopReader {
                 .contains(role) {
                 continue
             }
-            if role == kAXButtonRole || role == kAXImageRole {
+            if Self.modelButtonRoles.contains(role) || role == kAXImageRole {
                 let values = batch(element, labels).compactMap { $0 as? String }
                 let names = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                if needsPlacement, role == kAXButtonRole, names.contains(where: Self.isModel), let frame = bounds(element) {
+                if needsPlacement, Self.isModelControl(role: role, names: names), let frame = bounds(element) {
                     models.append((element, frame))
                 }
                 if needsPlacement, names.contains(where: { name in
@@ -125,6 +126,10 @@ final class DesktopReader {
         return snapshot
     }
 
+    static func isModelControl(role: String, names: [String]) -> Bool {
+        modelButtonRoles.contains(role) && names.contains(where: isModel)
+    }
+
     private static func isModel(_ name: String) -> Bool {
         ["select model", "选择模型", "選擇模型"].contains(name) || name.wholeMatch(of: modelName) != nil
     }
@@ -134,7 +139,7 @@ final class DesktopReader {
                        leftBoundary: CGFloat?) -> CGRect? {
         guard let target = placement(model: modelFrame, editor: editorFrame, window: windowFrame,
                                      size: size, leftBoundary: leftBoundary),
-              hitModel(model, center: CGPoint(x: modelFrame.midX, y: modelFrame.midY)),
+              hitModel(model, frame: modelFrame),
               isClear(target, window: window, pid: pid) else { return nil }
         return target
     }
@@ -146,12 +151,16 @@ final class DesktopReader {
         return result
     }
 
-    private func hitModel(_ model: AXUIElement, center: CGPoint) -> Bool {
-        var element = hit(center)
-        for _ in 0..<4 {
-            guard let current = element else { return false }
-            if CFEqual(current, model) { return true }
-            element = relatedElement(current, kAXParentAttribute)
+    private func hitModel(_ model: AXUIElement, frame: CGRect) -> Bool {
+        // Codex can expose the label as a group while the edge hits the pop-up button.
+        let inset = min(6, frame.width / 4)
+        for x in [frame.midX, frame.maxX - inset, frame.minX + inset] {
+            var element = hit(CGPoint(x: x, y: frame.midY))
+            for _ in 0..<4 {
+                guard let current = element else { break }
+                if CFEqual(current, model) { return true }
+                element = relatedElement(current, kAXParentAttribute)
+            }
         }
         return false
     }

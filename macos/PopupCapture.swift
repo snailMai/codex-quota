@@ -34,7 +34,17 @@ struct PopupCapture {
     func read(pid: pid_t) async throws -> Quota? {
         let region = CGRect(x: window.minX, y: window.maxY - 470,
                             width: min(window.width, 670), height: 470).intersection(window)
-        guard let capture = try await Self.capture(pid: pid, near: point, region: region) else { return nil }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        if let quota = try await recognizePopup(pid: pid, region: region, content: content, scale: 1) {
+            return quota
+        }
+        return try await recognizePopup(pid: pid, region: region, content: content, scale: 2)
+    }
+
+    private func recognizePopup(pid: pid_t, region: CGRect, content: SCShareableContent,
+                                scale: CGFloat) async throws -> Quota? {
+        guard let capture = try await Self.capture(pid: pid, near: point, region: region, content: content, scale: scale)
+        else { return nil }
         return try OCRProcess.recognize(.popup, image: capture.image)
     }
 
@@ -57,27 +67,35 @@ struct PopupCapture {
         let region = FooterCaptureGeometry.bottomRegion(in: window, width: 1500, height: 260)
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         else { return .captureUnavailable }
-        let primary: FooterResult
-        if let cropped = try? await capture(pid: pid, near: nil, region: region, content: content) {
-            primary = (try? OCRProcess.recognize(.footer(region: cropped.region, size: size), image: cropped.image))
-                ?? .captureUnavailable
-        } else {
-            primary = .captureUnavailable
+        if let cropped = try? await capture(pid: pid, near: nil, region: region, content: content, scale: 1) {
+            let quick = recognizeFooter(cropped, size: size, fast: true)
+            if quick.frame != nil { return quick }
         }
-        guard primary.frame == nil, allowWindowFallback else { return primary }
 
         // A window image supplies a second coordinate reference when a
         // display crop clips, scales, or otherwise misses the composer.
-        let windowCrop = try? await captureWindowFooter(pid: pid, window: window, content: content)
-        let fallback: FooterResult? = windowCrop.flatMap {
-            try? OCRProcess.recognize(.footer(region: $0.region, size: size), image: $0.image)
+        let windowCrop = allowWindowFallback ? try? await captureWindowFooter(pid: pid, window: window, content: content) : nil
+        if let windowCrop {
+            let quick = recognizeFooter(windowCrop, size: size, fast: true)
+            if quick.frame != nil { return quick }
         }
-        if let fallback {
+
+        let cropped = try? await capture(pid: pid, near: nil, region: region, content: content, scale: 2)
+        let primary = cropped.map { recognizeFooter($0, size: size, fast: false) } ?? .captureUnavailable
+        guard primary.frame == nil else { return primary }
+        if let windowCrop {
+            let fallback = recognizeFooter(windowCrop, size: size, fast: false)
             if case .captureUnavailable = primary { return fallback }
             if case .gapOccupied = fallback { return fallback }
             if fallback.frame != nil { return fallback }
         }
         return primary
+    }
+
+    private static func recognizeFooter(_ screenshot: (image: CGImage, region: CGRect), size: CGSize,
+                                        fast: Bool) -> FooterResult {
+        (try? OCRProcess.recognize(.footer(region: screenshot.region, size: size, fast: fast), image: screenshot.image))
+            ?? .captureUnavailable
     }
 
     private static func captureWindowFooter(pid: pid_t, window: CGRect, content: SCShareableContent)
@@ -93,8 +111,9 @@ struct PopupCapture {
         if #available(macOS 14.2, *) { scale = min(2, max(1, CGFloat(filter.pointPixelScale))) }
         else { scale = 1 }
         let config = SCStreamConfiguration()
-        config.width = Int(frame.width * scale)
-        config.height = Int(frame.height * scale)
+        let captureSize = FooterCaptureGeometry.windowCaptureSize(for: frame.size, preferredScale: scale)
+        config.width = Int(captureSize.width)
+        config.height = Int(captureSize.height)
         config.showsCursor = false
         if #available(macOS 14.2, *) { config.ignoreShadowsSingleWindow = true }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
@@ -106,7 +125,7 @@ struct PopupCapture {
     }
 
     private static func capture(pid: pid_t, near point: CGPoint?, region: CGRect,
-                                content supplied: SCShareableContent? = nil, scale: CGFloat = 2)
+                                content supplied: SCShareableContent? = nil, scale: CGFloat)
         async throws -> (image: CGImage, region: CGRect)? {
         let content: SCShareableContent
         if let supplied { content = supplied }

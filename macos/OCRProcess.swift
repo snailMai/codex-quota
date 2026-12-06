@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 
 enum OCRRequest: Codable {
     case popup
-    case footer(region: CGRect, size: CGSize)
+    case footer(region: CGRect, size: CGSize, fast: Bool = false)
 
     static let maximumImageBytes = 12 * 1024 * 1024
 }

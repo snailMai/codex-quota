@@ -1,6 +1,34 @@
 import CoreGraphics
 import Foundation
 
+enum AccessibilityFooter: Equatable {
+    case waiting
+    case unavailable
+    case positioned(CGRect)
+}
+
+struct FooterRoute {
+    enum Source: String {
+        case accessibility, calibrated, ocr
+    }
+
+    let anchor: (frame: CGRect, source: Source)?
+    let shouldCapture: Bool
+
+    init(accessibility: AccessibilityFooter, calibrated: CGRect?, visual: CGRect?) {
+        if case .positioned(let frame) = accessibility {
+            anchor = (frame, .accessibility)
+            shouldCapture = false
+        } else if let calibrated {
+            anchor = (calibrated, .calibrated)
+            shouldCapture = false
+        } else {
+            anchor = visual.map { ($0, .ocr) }
+            shouldCapture = accessibility == .unavailable
+        }
+    }
+}
+
 struct PopupWatch {
     private var window: CGRect?
     private var enteredAt: TimeInterval?
@@ -23,6 +51,12 @@ struct PopupWatch {
 }
 
 enum FooterCaptureGeometry {
+    static func windowCaptureSize(for size: CGSize, preferredScale: CGFloat) -> CGSize {
+        let pixelBudget: CGFloat = 3 * 1024 * 1024
+        let scale = min(preferredScale, sqrt(pixelBudget / (size.width * size.height)))
+        return CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+    }
+
     static func bottomRegion(in frame: CGRect, width: CGFloat, height: CGFloat) -> CGRect {
         let width = min(frame.width, width)
         let height = min(frame.height, height)

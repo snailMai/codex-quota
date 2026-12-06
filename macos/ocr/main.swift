@@ -12,8 +12,8 @@ do {
     switch request {
     case .popup:
         response = try JSONEncoder().encode(PopupQuota.read(image))
-    case .footer(let region, let size):
-        response = try JSONEncoder().encode(FooterPlacement.locate(in: image, region: region, size: size))
+    case .footer(let region, let size, let fast):
+        response = try JSONEncoder().encode(FooterPlacement.locate(in: image, region: region, size: size, fast: fast))
     }
     try FileHandle.standardOutput.write(contentsOf: response)
 } catch {

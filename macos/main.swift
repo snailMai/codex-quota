@@ -36,16 +36,19 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     private var footerInFlight = false
     private var nextFooterRead: TimeInterval = 0
     private var nextWindowFallback: TimeInterval = 0
-    private var footerWindow: CGRect?
+    private var placementWindow: CGRect?
+    private var placementGeneration = 0
     private var visualFrame: CGRect?
     private var footerProbe: FooterProbe?
-    private var accessibilityFrame: CGRect?
+    private var accessibilityFooter: AccessibilityFooter = .waiting
+    private var accessibilityTrusted = false
     private var calibratedFrame: CGRect?
     private var calibration: CalibratedFooter?
     private var calibrationPending = false
     private let calibrationKey = "calibratedModelFooter"
     private var captureState = ""
     private var footerState = ""
+    private var accessibilityFooterState = ""
     private var currentStatus = ""
     private var currentPlacement = ""
     private var resetDisplay = ""
@@ -179,6 +182,12 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     private func tick() {
         let trusted = AXIsProcessTrusted()
         let mayCapture = CGPreflightScreenCaptureAccess()
+        if trusted != accessibilityTrusted {
+            accessibilityTrusted = trusted
+            accessibilityFooter = .waiting
+            placementGeneration += 1
+            lastQuotaRead = -.infinity
+        }
         let permissions = "accessibility=\(trusted) screen=\(mayCapture)"
         if permissionState != permissions {
             permissionState = permissions
@@ -215,22 +224,24 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             visiblePID = pid
         }
         let window = PopupCapture.foregroundWindow(pid: pid)
+        if window != placementWindow {
+            placementWindow = window
+            placementGeneration += 1
+            accessibilityFooter = .waiting
+            clearVisualFooter()
+        }
+        if !trusted { accessibilityFooter = .unavailable }
         calibratedFrame = window.flatMap { calibration?.frame(in: $0, size: self.size) }
         if mayCapture {
             let awaitingLocalSources = sessionReadInFlight && sessionQuota.recordedAt == nil
                 || (trusted && (!lastQuotaRead.isFinite || (inFlight && quota == Quota())))
             readPopup(pid: pid, window: awaitingLocalSources ? nil : window)
-            if calibratedFrame == nil, !trusted || lastQuotaRead.isFinite {
-                locateFooter(pid: pid, window: window)
-            }
+            if let window, footerRoute.shouldCapture { locateFooter(pid: pid, window: window) }
         } else {
             popupWatch = PopupWatch()
-            visualFrame = nil
-            footerProbe = nil
-            footerWindow = nil
+            clearVisualFooter()
         }
         guard trusted else {
-            accessibilityFrame = nil
             quota = Quota()
             renderPanel()
             if visibleQuota == Quota() {
@@ -238,24 +249,21 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             }
             return
         }
+        renderPanel()
         guard !inFlight else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let refresh = now - lastQuotaRead >= 5
-        let needsPlacement = calibratedFrame == nil
-        if !needsPlacement, !refresh {
-            renderPanel()
-            return
-        }
-        if refresh { lastQuotaRead = now }
         inFlight = true
         let size = size
+        let generation = placementGeneration
         worker.async { [weak self] in
             guard let self else { return }
             let result = self.reader.read(pid: pid, size: size, refreshQuota: refresh,
-                                          needsPlacement: needsPlacement)
+                                          needsPlacement: true)
             DispatchQueue.main.async {
                 self.inFlight = false
-                guard self.visiblePID == pid,
+                guard self.visiblePID == pid, self.placementGeneration == generation,
+                      AXIsProcessTrusted(), PopupCapture.foregroundWindow(pid: pid) == window,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                 self.display(result)
             }
@@ -264,17 +272,26 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
 
     private func reset() {
         panel.orderOut(nil)
+        if visiblePID != nil { placementGeneration += 1 }
         visiblePID = nil
         lastQuotaRead = -.infinity
         quota = Quota()
-        accessibilityFrame = nil
-        visualFrame = nil
-        footerProbe = nil
+        accessibilityFooter = .waiting
         calibratedFrame = nil
-        footerWindow = nil
-        nextFooterRead = 0
+        placementWindow = nil
+        clearVisualFooter()
         popupWatch = PopupWatch()
         updateMenuBar()
+    }
+
+    private func clearVisualFooter() {
+        visualFrame = nil
+        footerProbe = nil
+        nextFooterRead = 0
+    }
+
+    private var footerRoute: FooterRoute {
+        FooterRoute(accessibility: accessibilityFooter, calibrated: calibratedFrame, visual: visualFrame)
     }
 
     private var visibleQuota: Quota {
@@ -376,22 +393,15 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func locateFooter(pid: pid_t, window: CGRect?) {
-        if window != footerWindow {
-            footerWindow = window
-            visualFrame = nil
-            footerProbe = nil
-            nextFooterRead = 0
-            if accessibilityFrame == nil { renderPanel() }
-        }
+    private func locateFooter(pid: pid_t, window: CGRect) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard let window, accessibilityFrame == nil, !popupInFlight, !footerInFlight,
-              now >= nextFooterRead else { return }
+        guard !popupInFlight, !footerInFlight, now >= nextFooterRead else { return }
         footerInFlight = true
         nextFooterRead = now + 8
         let allowWindowFallback = now >= nextWindowFallback
         let size = size
         let priorProbe = footerProbe
+        let generation = placementGeneration
         Task { @MainActor [weak self] in
             let update = await Task.detached(priority: .utility) { () -> (FooterResult, FooterProbe?)? in
                 if let priorProbe,
@@ -411,7 +421,8 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             self.footerInFlight = false
             guard let (result, probe) = update else { return }
             if allowWindowFallback { self.nextWindowFallback = ProcessInfo.processInfo.systemUptime + 30 }
-            guard self.visiblePID == pid, self.footerWindow == window,
+            guard self.visiblePID == pid, self.placementGeneration == generation,
+                  self.footerRoute.shouldCapture, CGPreflightScreenCaptureAccess(),
                   PopupCapture.foregroundWindow(pid: pid) == window,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             self.visualFrame = result.frame
@@ -436,7 +447,18 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             quota = result.quota
             lastQuotaRead = ProcessInfo.processInfo.systemUptime
         }
-        accessibilityFrame = result.frame
+        if let frame = result.frame, placementWindow.map({ $0.insetBy(dx: -2, dy: -2).contains(frame) }) != false {
+            accessibilityFooter = .positioned(frame)
+            clearVisualFooter()
+        } else {
+            accessibilityFooter = .unavailable
+        }
+        let accessibilityState = "window=\(result.windowFound) model=\(result.modelFound) editor=\(result.editorFound)"
+            + " scanComplete=\(result.scanComplete) positioned=\(accessibilityFooter != .unavailable)"
+        if result.quotaRefreshed, accessibilityState != accessibilityFooterState {
+            accessibilityFooterState = accessibilityState
+            log.notice("Accessibility placement: \(accessibilityState, privacy: .public)")
+        }
         renderPanel()
         let visible = visibleQuota
         let haveQuota = visible != Quota()
@@ -461,7 +483,7 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
 
     private func renderPanel() {
         let path: String
-        if let frame = calibratedFrame ?? accessibilityFrame ?? visualFrame, let primaryScreen = NSScreen.screens.first {
+        if let (frame, source) = footerRoute.anchor, let primaryScreen = NSScreen.screens.first {
             let point = CGPoint(x: frame.minX, y: primaryScreen.frame.maxY - frame.maxY)
             let target = CGRect(origin: point, size: frame.size)
             if panel.frame != target {
@@ -487,8 +509,8 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             }
             if !panel.isVisible { panel.orderFrontRegardless() }
             if panel.isVisible {
-                let source = calibratedFrame != nil ? "calibrated" : (accessibilityFrame == nil ? "ocr" : "accessibility")
-                path = value == Quota() ? "left-of-model-\(source)-waiting" : "left-of-model-\(source)-with-data-inline"
+                let suffix = value == Quota() ? "waiting" : "with-data-inline"
+                path = "left-of-model-\(source.rawValue)-\(suffix)"
             } else {
                 path = "panel-hidden"
             }

@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import AppKit
+import ApplicationServices
 
 func check(_ condition: @autoclosure () -> Bool, _ name: String) {
     guard condition() else {
@@ -75,6 +76,18 @@ check(besideRing.map { $0.maxX + 4 <= contextRing.minX } == true, "keep the nati
 check(FooterPlacement.frame(leftOf: recognizedModel, in: footer, size: size) { _ in false } == nil,
       "hide when the full available gap is occupied")
 let movedWindow = CGRect(x: -1800, y: 90, width: 1600, height: 900)
+let largeWindow = CGRect(x: -4100, y: 80, width: 3840, height: 2160)
+let largeCapture = FooterCaptureGeometry.windowCaptureSize(for: largeWindow.size, preferredScale: 2)
+check(FooterCaptureGeometry.windowCaptureSize(for: CGSize(width: 800, height: 600), preferredScale: 2)
+      == CGSize(width: 1600, height: 1200), "retain Retina resolution when the full window fits the pixel budget")
+check(largeCapture.width * largeCapture.height <= 3 * 1024 * 1024
+      && abs(largeCapture.width / largeCapture.height - largeWindow.width / largeWindow.height) < 0.002,
+      "bound a large window while retaining its aspect ratio")
+let largeFooter = FooterCaptureGeometry.bottomRegion(in: largeWindow, width: 1500, height: 340)
+let largeFooterPixels = FooterCaptureGeometry.pixelRect(for: largeFooter, in: largeWindow, image: largeCapture)
+check(largeFooterPixels.maxX == largeCapture.width && largeFooterPixels.maxY == largeCapture.height
+      && largeFooterPixels.width > 0 && largeFooterPixels.height > 0,
+      "retain bottom-right crop coordinates after scaling a window on a second display")
 let movedFooter = FooterCaptureGeometry.bottomRegion(in: movedWindow, width: 1500, height: 340)
 check(movedFooter == CGRect(x: -1700, y: 650, width: 1500, height: 340), "position on a left-side display")
 check(FooterCaptureGeometry.pixelRect(for: movedFooter, in: movedWindow, image: movedWindow.size)
@@ -233,5 +246,52 @@ if CommandLine.arguments.count > 3 {
                                                        using: helper)
     let direct = try FooterPlacement.locate(in: cropped, region: region, size: singleLine)
     check(result.frame == direct.frame && result.frame != nil, "worker retains Retina geometry for the wide footer")
+    let fast: FooterResult = try OCRProcess.recognize(.footer(region: region, size: singleLine, fast: true),
+                                                     image: cropped, using: helper)
+    check(fast.frame.map { frame in
+        guard let reference = direct.frame else { return false }
+        return abs(frame.minX - reference.minX) <= 4 && abs(frame.midY - reference.midY) <= 4
+            && frame.size == reference.size
+    } == true, "quick worker keeps the complete inline row at the Retina icon placement")
 }
-print("47 macOS checks passed")
+if CommandLine.arguments.count > 2 {
+    let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: CommandLine.arguments[2]) as CFURL, nil)!
+    let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+    let region = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    let fast: FooterResult = try OCRProcess.recognize(.footer(region: region, size: size, fast: true),
+                                                     image: image, using: helper)
+    // A low-quality miss keeps the full-resolution retry available.
+    check(fast.frame.map { $0.minX > 170 && $0.maxX < 525 && $0.midY > 260 && $0.midY < 286 } ?? true,
+          "quick text recognition only returns a clear placement left of the model")
+}
+let axFrame = CGRect(x: 310, y: 420, width: 286, height: 22)
+let calibrationFrame = axFrame.offsetBy(dx: -10, dy: 0)
+let screenshotFrame = axFrame.offsetBy(dx: -30, dy: 0)
+let locatedByAX = FooterRoute(accessibility: .positioned(axFrame), calibrated: calibrationFrame,
+                              visual: screenshotFrame)
+check(locatedByAX.anchor?.source == .accessibility && locatedByAX.anchor?.frame == axFrame
+      && !locatedByAX.shouldCapture, "use AX before any fallback and avoid location capture")
+let awaitingAX = FooterRoute(accessibility: .waiting, calibrated: nil, visual: nil)
+check(awaitingAX.anchor == nil && !awaitingAX.shouldCapture, "wait for the first AX result before capturing")
+let calibratedWhileWaiting = FooterRoute(accessibility: .waiting, calibrated: calibrationFrame, visual: nil)
+check(calibratedWhileWaiting.anchor?.source == .calibrated && !calibratedWhileWaiting.shouldCapture,
+      "keep an existing calibration visible while AX is pending")
+let calibratedWithoutAX = FooterRoute(accessibility: .unavailable, calibrated: calibrationFrame,
+                                     visual: screenshotFrame)
+check(calibratedWithoutAX.anchor?.source == .calibrated && !calibratedWithoutAX.shouldCapture,
+      "use valid calibration without starting capture when AX is unavailable")
+let captureWithoutAX = FooterRoute(accessibility: .unavailable, calibrated: nil, visual: nil)
+check(captureWithoutAX.anchor == nil && captureWithoutAX.shouldCapture,
+      "capture only after there is no AX position or calibration")
+let recheckCapture = FooterRoute(accessibility: .unavailable, calibrated: nil, visual: screenshotFrame)
+check(recheckCapture.anchor?.source == .ocr && recheckCapture.shouldCapture,
+      "keep the screenshot anchor and allow its lightweight rechecks")
+check(DesktopReader.isModelControl(role: kAXPopUpButtonRole, names: ["gpt-6.2 sol high"]),
+      "recognize the macOS model selector when Codex exposes it as a pop-up button")
+check(DesktopReader.isModelControl(role: kAXButtonRole, names: ["选择模型"]),
+      "continue to recognize model selectors exposed as ordinary buttons")
+check(!DesktopReader.isModelControl(role: kAXPopUpButtonRole, names: ["permissions"]),
+      "an unrelated pop-up button cannot be used as the model anchor")
+check(!DesktopReader.isModelControl(role: kAXStaticTextRole, names: ["gpt-6.2 sol high"]),
+      "a model name in a text label cannot be used as the model anchor")
+print("60 macOS checks passed")
