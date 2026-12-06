@@ -1,0 +1,237 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import AppKit
+
+func check(_ condition: @autoclosure () -> Bool, _ name: String) {
+    guard condition() else {
+        FileHandle.standardError.write(Data("Failed: \(name)\n".utf8))
+        exit(1)
+    }
+}
+
+let both = Quota(usageDescriptions: ["5-hour usage: 21% left. Weekly usage: 56% left"])
+check(both.fiveHours == 21 && both.weekly == 56, "Windows Usage description")
+let separate = Quota(usageDescriptions: ["5-hour usage: 0% left", "Weekly usage: 100% left."])
+check(separate.fiveHours == 0 && separate.weekly == 100, "separate labels and percentage limits")
+let weekly = Quota(usageDescriptions: ["WEEKLY USAGE: 56% left."])
+check(weekly.fiveHours == nil && weekly.weekly == 56, "weekly-only quota and mixed case")
+let invalid = Quota(usageDescriptions: ["5-hour usage: 101% left. Weekly usage: 19% used."])
+check(invalid == Quota(), "out-of-range and used percentages")
+check(Quota(usageDescriptions: ["Context usage: 80%", "Remaining quota: 50%"]) == Quota(), "unrelated percentages")
+check(Quota.text(nil) == "--" && Quota.text(0) == "0%", "missing value is distinct from zero")
+
+let window = CGRect(x: 0, y: 0, width: 800, height: 600)
+let editor = CGRect(x: 60, y: 460, width: 600, height: 64)
+let model = CGRect(x: 530, y: 531, width: 100, height: 24)
+let size = CGSize(width: 119, height: 21)
+check(placement(model: model, editor: editor, window: window, size: size)
+      == CGRect(x: 403, y: 532.5, width: 119, height: 21), "left of model selector")
+check(placement(model: model.offsetBy(dx: -430, dy: 0), editor: editor, window: window, size: size)
+      == nil, "insufficient room on the left")
+check(placement(model: model.offsetBy(dx: 0, dy: -120), editor: editor, window: window, size: size)
+      == nil, "button outside the composer footer")
+check(placement(model: model.offsetBy(dx: 0, dy: 80), editor: editor, window: window, size: size)
+      == nil, "offscreen button")
+check(placement(model: model, editor: editor, window: window, size: size, leftBoundary: 494)
+      == CGRect(x: 367, y: 532.5, width: 119, height: 21), "leaves the native context ring uncovered")
+check(placement(model: model, editor: editor, window: window, size: size, leftBoundary: 170)
+      == nil, "cannot fit to the left of the context ring")
+
+func fragment(_ text: String, x: Double, y: Double) -> PopupText {
+    PopupText(text: text, bounds: CGRect(x: x, y: y, width: 0.20, height: 0.04))
+}
+let popup = [
+    fragment("Usage source: Your Plus plan", x: 0.19, y: 0.87),
+    fragment("5-hour limit", x: 0.19, y: 0.65),
+    fragment("Weekly limit", x: 0.19, y: 0.48),
+    fragment("80% left", x: 0.78, y: 0.65),
+    fragment("67% left", x: 0.78, y: 0.48),
+    fragment("Credits", x: 0.19, y: 0.32),
+    fragment("0 credits", x: 0.78, y: 0.32),
+]
+let expected = Quota(usageDescriptions: ["5-hour usage: 80% left. Weekly usage: 67% left"])
+check(PopupQuota.parse(popup) == expected, "popup values matched by row")
+check(PopupQuota.parse(Array(popup.dropFirst())) == nil, "unrelated percentages lack a usage marker")
+check(PopupQuota.parse(popup.filter { $0.text != "67% left" }) == nil, "missing weekly value")
+check(PopupQuota.parse(popup.map {
+    $0.text == "80% left" ? fragment("180% left", x: 0.78, y: 0.65) : $0
+}) == nil, "invalid popup percent")
+check(PopupQuota.parse([
+    fragment("Usage source: Your Plus plan", x: 0.19, y: 0.88),
+    fragment("5-hour limit 80% left", x: 0.19, y: 0.65),
+    fragment("Weekly limit 67% left", x: 0.19, y: 0.48),
+]) == expected, "OCR returns an entire row as a single fragment")
+
+let footer = CGRect(x: 0, y: 0, width: 900, height: 180)
+let recognizedModel = CGRect(x: 640, y: 100, width: 132, height: 18)
+let contextRing = CGRect(x: 606, y: 98, width: 20, height: 24)
+check(FooterPlacement.frame(leftOf: recognizedModel, in: footer, size: size) { _ in true }
+      == CGRect(x: 509, y: 98.5, width: 119, height: 21), "place left of the OCR model label")
+let besideRing = FooterPlacement.frame(leftOf: recognizedModel, in: footer, size: size) {
+    !$0.intersects(contextRing)
+}
+check(besideRing.map { $0.maxX + 4 <= contextRing.minX } == true, "keep the native context ring clear")
+check(FooterPlacement.frame(leftOf: recognizedModel, in: footer, size: size) { _ in false } == nil,
+      "hide when the full available gap is occupied")
+let movedWindow = CGRect(x: -1800, y: 90, width: 1600, height: 900)
+let movedFooter = FooterCaptureGeometry.bottomRegion(in: movedWindow, width: 1500, height: 340)
+check(movedFooter == CGRect(x: -1700, y: 650, width: 1500, height: 340), "position on a left-side display")
+check(FooterCaptureGeometry.pixelRect(for: movedFooter, in: movedWindow, image: movedWindow.size)
+      == CGRect(x: 100, y: 560, width: 1500, height: 340), "map a non-Retina window capture")
+check(FooterCaptureGeometry.pixelRect(for: movedFooter, in: movedWindow, image: CGSize(width: 3200, height: 1800))
+      == CGRect(x: 200, y: 1120, width: 3000, height: 680), "map a Retina window capture")
+let calibrated = CalibratedFooter(pointer: CGPoint(x: 640, y: 545), window: window, size: size)
+check(calibrated?.frame(in: window, size: size) == CGRect(x: 513, y: 534.5, width: 119, height: 21),
+      "store a precise model-left position")
+check(calibrated?.frame(in: window.offsetBy(dx: -90, dy: 50), size: size)
+      == CGRect(x: 423, y: 584.5, width: 119, height: 21), "follow the window when it moves")
+check(calibrated?.frame(in: window.insetBy(dx: 30, dy: 0), size: size) == nil,
+      "do not use an old calibration on a resized layout")
+check(CalibratedFooter(pointer: CGPoint(x: 100, y: 540), window: window, size: size) == nil,
+      "reject points outside the expected model toolbar")
+
+if let fixture = CommandLine.arguments.dropFirst().first {
+    let url = URL(fileURLWithPath: fixture) as CFURL
+    let source = CGImageSourceCreateWithURL(url, nil)
+    let image = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+    let actual = image.flatMap { try? PopupQuota.read($0) }
+    check(actual == expected, "Vision on the supplied quota popup")
+    print("Quota popup screenshot OCR passed")
+}
+if CommandLine.arguments.count > 2 {
+    let url = URL(fileURLWithPath: CommandLine.arguments[2]) as CFURL
+    let source = CGImageSourceCreateWithURL(url, nil)
+    let image = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+    let frame = try image.flatMap {
+        try FooterPlacement.find(in: $0, region: CGRect(x: 0, y: 0, width: $0.width, height: $0.height),
+                                 size: size)
+    }
+    check(frame.map { $0.minX > 170 && $0.maxX < 525 && $0.midY > 260 && $0.midY < 286 } == true,
+          "position in front of the model and clear of the existing circle in the supplied screenshot")
+    print("Model-left screenshot placement passed")
+}
+if CommandLine.arguments.count > 3 {
+    let url = URL(fileURLWithPath: CommandLine.arguments[3]) as CFURL
+    let source = CGImageSourceCreateWithURL(url, nil)
+    let image = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+    let cropped = image?.cropping(to: CGRect(x: 135, y: 28, width: 2400, height: 400))
+    let frame = try cropped.flatMap {
+        try FooterPlacement.find(in: $0, region: CGRect(x: 67.5, y: 14, width: 1200, height: 200), size: size)
+    }
+    check(frame.map { $0.minX > 850 && $0.maxX < 1060 && $0.midY > 170 && $0.midY < 190 } == true,
+          "place left of the icon-only model control in the supplied Retina screenshot")
+    print("Icon-only model placement passed")
+}
+let logs = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_TEST_DIR"]!, isDirectory: true)
+    .appendingPathComponent("sessions", isDirectory: true)
+var utc = Calendar(identifier: .gregorian)
+utc.timeZone = TimeZone(secondsFromGMT: 0)!
+let logNow = ISO8601DateFormatter().date(from: "2026-12-06T00:00:00Z")!
+let logDay = logs.appendingPathComponent("2026/12/06", isDirectory: true)
+try FileManager.default.createDirectory(at: logDay, withIntermediateDirectories: true)
+let five = Int(logNow.timeIntervalSince1970) + 7200
+let seven = Int(logNow.timeIntervalSince1970) + 259200
+func writeLog(_ name: String, account: String, source: String = "Codex Desktop",
+              date: String = "2026-12-06T00:00:00.123Z", fiveUsed: Double = 24.5,
+              weeklyUsed: Double = 51) throws {
+    let meta = #"{"type":"session_meta","payload":{"originator":"\#(source)","creator_account_id":"\#(account)"}}"#
+    let event = #"{"type":"event_msg","timestamp":"\#(date)","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":10080,"resets_at":\#(seven),"used_percent":\#(weeklyUsed)},"secondary":{"window_minutes":300,"resets_at":\#(five),"used_percent":\#(fiveUsed)}}}}"#
+    try (meta + "\n" + event + "\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"")
+        .write(to: logDay.appendingPathComponent("rollout-" + name + ".jsonl"), atomically: true, encoding: .utf8)
+}
+try writeLog("desktop", account: "one")
+try writeLog("terminal", account: "two", source: "codex-tui")
+try writeLog("future", account: "three", date: "2026-12-06T10:00:00Z")
+let sessionReader = SessionQuotaReader(root: logs)
+let initial = sessionReader.read(now: logNow, calendar: utc)
+let reset = initial.resets
+check(reset.fiveHours?.timeIntervalSince1970 == Double(five) && reset.weekly?.timeIntervalSince1970 == Double(seven),
+      "recover both desktop resets despite a partial tail, swapped windows, a CLI log and a future log")
+check(sessionReader.read(now: Date(timeIntervalSince1970: Double(five)), calendar: utc).remaining.fiveHours == nil,
+      "discard expired reset windows")
+check(initial.remaining.fiveHours == 75 && initial.remaining.weekly == 49,
+      "recover both remaining percentages from local metadata without opening the popup")
+try writeLog("desktop-next", account: "one", date: "2026-12-06T00:00:01Z", fiveUsed: 44, weeklyUsed: 52)
+let next = sessionReader.read(now: logNow.addingTimeInterval(2), calendar: utc)
+check(next.remaining.fiveHours == 56 && next.remaining.weekly == 48,
+      "a later local record updates both percentages without popup data")
+let earlierPopup = Quota(usageDescriptions: ["5-hour usage: 80% left. Weekly usage: 67% left"])
+check(next.percentages(popup: earlierPopup, popupDate: logNow, now: logNow) == next.remaining,
+      "a newer session record supersedes a previously captured popup")
+check(next.percentages(popup: earlierPopup, popupDate: logNow.addingTimeInterval(3), now: logNow) == earlierPopup,
+      "a newer popup can still improve accuracy when the user opens it")
+check(next.percentages(popup: earlierPopup, popupDate: logNow,
+                       now: Date(timeIntervalSince1970: Double(five))).fiveHours == nil,
+      "a popup sample from before a rollover cannot restore an expired reading")
+try writeLog("desktop-later", account: "one", date: "2026-12-06T00:00:03Z", fiveUsed: 101, weeklyUsed: 100)
+let invalidUsage = sessionReader.read(now: logNow.addingTimeInterval(4), calendar: utc)
+check(invalidUsage.remaining.fiveHours == nil && invalidUsage.remaining.weekly == 0,
+      "reject an invalid percentage and preserve a valid zero")
+try writeLog("other", account: "other-account")
+check(sessionReader.read(now: logNow, calendar: utc) == SessionQuota(), "suppress ambiguous accounts")
+let labels = reset.labels(now: logNow)
+check(labels.fiveHours.range(of: #"^\d{2}:\d{2}$"#, options: .regularExpression) != nil
+      && labels.weekly.range(of: #"^\d{2}/\d{2} \d{2}:\d{2}$"#, options: .regularExpression) != nil,
+      "format both reset dates independently from a live percentage")
+check(reset.labels(now: Date(timeIntervalSince1970: Double(five))).fiveHours == "--",
+      "the view stops displaying a cached time when that window expires")
+let worstWeekly = "Weekly · 100% 12/31 23:59"
+let widest = "◌ 5-hour · 100% 23:59  --  ◌ " + worstWeekly
+check((widest as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .medium)]).width < 286,
+      "full Windows-style layout fits on one line")
+let singleLine = CGSize(width: 286, height: 22)
+check(calibrated?.frame(in: window, size: singleLine)?.maxX == 632,
+      "existing calibration keeps the right edge when switching to a longer single line")
+if CommandLine.arguments.count > 3 {
+    let url = URL(fileURLWithPath: CommandLine.arguments[3]) as CFURL
+    let source = CGImageSourceCreateWithURL(url, nil)
+    let image = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+    let cropped = image?.cropping(to: CGRect(x: 135, y: 28, width: 2400, height: 400))
+    let region = CGRect(x: 67.5, y: 14, width: 1200, height: 200)
+    let frame = try cropped.flatMap { try FooterPlacement.find(in: $0, region: region, size: singleLine) }
+    check(frame.map { $0.minX > 650 && $0.maxX < 1060 && $0.width == singleLine.width } == true,
+          "fit the complete single line to the left of the icon in the supplied screenshot")
+    print("Full single-line screenshot placement passed")
+}
+var hover = PopupWatch()
+check(!hover.shouldRead(in: window, at: 0), "OCR does not start at pointer entry")
+check(hover.shouldRead(in: window, at: 1), "OCR can start after hovering without a local reading")
+check(!hover.shouldRead(in: window, at: 10), "OCR does not repeat on a stationary pointer")
+check(!hover.shouldRead(in: nil, at: 11), "leaving the area cancels the hover")
+check(!hover.shouldRead(in: window, at: 12) && hover.shouldRead(in: window, at: 13),
+      "entering again permits another one-shot read")
+
+let helper = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_TEST_DIR"]!)
+    .appendingPathComponent("CodexQuotaOCR")
+let bitmap = CGContext(data: nil, width: 160, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+bitmap.setFillColor(CGColor(gray: 1, alpha: 1))
+bitmap.fill(CGRect(x: 0, y: 0, width: 160, height: 100))
+let blank = bitmap.makeImage()!
+let blankReading: Quota? = try OCRProcess.recognize(.popup, image: blank, using: helper)
+check(blankReading == nil, "the signed-helper protocol distinguishes a blank popup from failure")
+do {
+    let _: Quota? = try OCRProcess.recognize(.popup, image: blank, using: URL(fileURLWithPath: "/usr/bin/false"))
+    check(false, "an early child exit must report failure")
+} catch {
+    // A closed pipe must not signal or terminate the app.
+}
+if CommandLine.arguments.count > 1 {
+    let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL, nil)!
+    let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+    let isolated: Quota? = try OCRProcess.recognize(.popup, image: image, using: helper)
+    let direct = try PopupQuota.read(image)
+    check(isolated == direct && isolated != nil, "worker and direct OCR agree on the quota screenshot")
+}
+if CommandLine.arguments.count > 3 {
+    let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: CommandLine.arguments[3]) as CFURL, nil)!
+    let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+    let cropped = image.cropping(to: CGRect(x: 135, y: 28, width: 2400, height: 400))!
+    let region = CGRect(x: 67.5, y: 14, width: 1200, height: 200)
+    let result: FooterResult = try OCRProcess.recognize(.footer(region: region, size: singleLine), image: cropped,
+                                                       using: helper)
+    let direct = try FooterPlacement.locate(in: cropped, region: region, size: singleLine)
+    check(result.frame == direct.frame && result.frame != nil, "worker retains Retina geometry for the wide footer")
+}
+print("47 macOS checks passed")
