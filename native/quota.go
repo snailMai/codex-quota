@@ -8,12 +8,14 @@ import (
 	"runtime"
 	"strconv"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 type quotaWindow struct {
 	percent int
 	valid   bool
+	resetAt int64
 }
 
 type quotas struct {
@@ -194,6 +196,7 @@ func runQuotaReader(ctx context.Context, requests <-chan uintptr, results chan<-
 	}
 	var reader quotaReader
 	defer reader.close()
+	logs := newResetLogReader()
 	for {
 		select {
 		case <-ctx.Done():
@@ -208,6 +211,10 @@ func runQuotaReader(ctx context.Context, requests <-chan uintptr, results chan<-
 			}
 			if result.err == nil {
 				result.value, result.err = reader.read(host)
+				if result.value.Five.valid || result.value.Weekly.valid {
+					now := time.Now()
+					result.value = logs.read(now).apply(result.value, now)
+				}
 			}
 			results <- result
 		}

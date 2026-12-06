@@ -2,9 +2,11 @@
 
 在 Windows 版 Codex 的模型按钮左侧显示 5 小时和每周剩余额度。程序每 5 秒通过 Windows UI Automation 读取本机 `Usage` 按钮的百分比，空缺数据以 `--` 显示。
 
+当前源码在空间足够时也会显示两档重置时间，例如 `5-hour · 23% 01:20 -- Weekly · 89% 12/08 18:37`。时间来自今天和昨天的本机 Codex Desktop 会话日志。时间缺失、过期或近期日志账号来源有冲突时显示 `--`。
+
 ## 使用
 
-1. 在 GitHub Releases 下载 `codex-quota-v1.0.0-windows-x64.zip`，解压整个 ZIP。
+1. 在 GitHub Releases 下载 `codex-quota-v1.0.0-windows-x64.zip`，解压整个 ZIP。公开下载包可显示百分比。要使用这里的重置时间改动，请从下方的源码构建。
 2. 打开已登录的 Codex 桌面端，让输入框可见。
 3. 双击 `launch.cmd`。请保留旁边的 `dist` 目录。
 

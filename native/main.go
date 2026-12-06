@@ -35,8 +35,9 @@ func locate(ctx context.Context, worker string, host uintptr, size geometry) loc
 }
 
 func printQuota(q quotas) {
-	fmt.Printf("usage_read_at=%s five=%d five_present=%t weekly=%d weekly_present=%t\n",
-		time.Now().Format("15:04:05.000"), q.Five.percent, q.Five.valid, q.Weekly.percent, q.Weekly.valid)
+	fmt.Printf("usage_read_at=%s five=%d five_present=%t five_reset=%s weekly=%d weekly_present=%t weekly_reset=%s\n",
+		time.Now().Format("15:04:05.000"), q.Five.percent, q.Five.valid, resetLabel(q.Five.resetAt, "15:04"),
+		q.Weekly.percent, q.Weekly.valid, resetLabel(q.Weekly.resetAt, "01/02T15:04"))
 }
 
 func queryMode() error {

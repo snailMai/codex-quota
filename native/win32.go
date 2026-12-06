@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -359,6 +360,13 @@ func (o *overlay) close() {
 	*o = overlay{}
 }
 
+func resetLabel(resetAt int64, format string) string {
+	if resetAt <= 0 {
+		return "--"
+	}
+	return time.Unix(resetAt, 0).Local().Format(format)
+}
+
 func (o *overlay) draw(dc uintptr) {
 	p := o.position
 	background, _, _ := brush.Call(uintptr(p.Background))
@@ -387,16 +395,16 @@ func (o *overlay) draw(dc uintptr) {
 		textOut.Call(dc, uintptr(right), uintptr((p.Height-size.Y)/2), pointer(&chars[0]), uintptr(len(chars)-1))
 	}
 	for _, item := range []struct {
-		Name   string
-		Window quotaWindow
-	}{{"Weekly", o.value.Weekly}, {"5-hour", o.value.Five}} {
+		Name, ResetFormat string
+		Window            quotaWindow
+	}{{"Weekly", "01/02 15:04", o.value.Weekly}, {"5-hour", "15:04", o.value.Five}} {
 		percent, valid := item.Window.percent, item.Window.valid
 		label := item.Name + " · --"
 		if valid {
 			label = fmt.Sprintf("%s · %d%%", item.Name, percent)
 		}
 		if p.Dates {
-			label += " --"
+			label += " " + resetLabel(item.Window.resetAt, item.ResetFormat)
 		}
 		drawText(label)
 		right -= 12 * s / 96

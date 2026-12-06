@@ -7,11 +7,11 @@ func TestParseQuotaDescription(t *testing.T) {
 		name, text string
 		want       quotas
 	}{
-		{"both windows", "5-hour usage: 21% left. Weekly usage: 56% left", quotas{quotaWindow{21, true}, quotaWindow{56, true}}},
-		{"zero and full", "5-hour usage: 0% left. Weekly usage: 100% left", quotas{quotaWindow{0, true}, quotaWindow{100, true}}},
-		{"weekly only", "Weekly usage: 56% left", quotas{Weekly: quotaWindow{56, true}}},
+		{"both windows", "5-hour usage: 21% left. Weekly usage: 56% left", quotas{quotaWindow{percent: 21, valid: true}, quotaWindow{percent: 56, valid: true}}},
+		{"zero and full", "5-hour usage: 0% left. Weekly usage: 100% left", quotas{quotaWindow{valid: true}, quotaWindow{percent: 100, valid: true}}},
+		{"weekly only", "Weekly usage: 56% left", quotas{Weekly: quotaWindow{percent: 56, valid: true}}},
 		{"other button", "Using credits", quotas{}},
-		{"bad percent", "5-hour usage: 101% left. Weekly usage: 56% left", quotas{Weekly: quotaWindow{56, true}}},
+		{"bad percent", "5-hour usage: 101% left. Weekly usage: 56% left", quotas{Weekly: quotaWindow{percent: 56, valid: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := parseQuotaDescription(tc.text); got != tc.want {
