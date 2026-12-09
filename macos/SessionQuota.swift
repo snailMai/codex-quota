@@ -24,9 +24,12 @@ struct QuotaResets: Equatable {
 }
 
 struct SessionQuota: Equatable {
+    var account: String?
     var recordedAt: Date?
     var remaining = Quota()
     var resets = QuotaResets()
+    var fiveHoursFromRefresh = false
+    var weeklyFromRefresh = false
 
     func percentages(popup: Quota, popupDate: Date?, now: Date = Date()) -> Quota {
         let popupIsNewer = (popupDate ?? .distantPast) >= (recordedAt ?? .distantPast)
@@ -42,6 +45,11 @@ struct SessionQuota: Equatable {
         result.weekly = select(logged: remaining.weekly, captured: popup.weekly, reset: resets.weekly)
         return result
     }
+}
+
+struct FiveHourWindowEvidence: Codable {
+    let observedAt: Date
+    let reset: Date
 }
 
 final class SessionQuotaReader {
@@ -101,7 +109,9 @@ final class SessionQuotaReader {
         return formatter
     }()
     private var cache: [URL: CachedFile] = [:]
-    private static let fileKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey,
+    private(set) var hasAccountConflict = false
+    private(set) var lastUsedFiveHourWindow: FiveHourWindowEvidence?
+    private static let fileKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
                                                        .fileSizeKey, .contentModificationDateKey]
 
     init(root: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) {
@@ -111,22 +121,8 @@ final class SessionQuotaReader {
     }
 
     func read(now: Date = Date(), calendar: Calendar = .current) -> SessionQuota {
-        let days = [now, calendar.date(byAdding: .day, value: -1, to: now)].compactMap { $0 }
-        let files = days.flatMap { date -> [(URL, FileStamp)] in
-            let parts = calendar.dateComponents([.year, .month, .day], from: date)
-            guard let year = parts.year, let month = parts.month, let day = parts.day else { return [] }
-            let directory = root.appendingPathComponent(String(format: "%04d/%02d/%02d", year, month, day),
-                                                        isDirectory: true)
-            let candidates = (try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(Self.fileKeys)))
-                ?? []
-            return candidates.compactMap { url -> (URL, FileStamp)? in
-                guard url.lastPathComponent.hasPrefix("rollout-"), url.pathExtension == "jsonl",
-                      let values = try? url.resourceValues(forKeys: Self.fileKeys), values.isRegularFile == true,
-                      values.isSymbolicLink != true, let size = values.fileSize, size > 0,
-                      let modified = values.contentModificationDate else { return nil }
-                return (url, FileStamp(size: size, modified: modified))
-            }
-        }.sorted { first, second in
+        let earliest = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now)) ?? now
+        let files = recentFiles(since: earliest).sorted { first, second in
             if first.1.modified == second.1.modified { return first.0.path < second.0.path }
             return first.1.modified > second.1.modified
         }
@@ -134,6 +130,7 @@ final class SessionQuotaReader {
         var nextCache: [URL: CachedFile] = [:]
         var accounts = Set<String>()
         var newest: Snapshot?
+        var usedWindow: FiveHourWindowEvidence?
         for (url, stamp) in files.prefix(8) {
             let entry: CachedFile
             if let found = cache[url], found.stamp == stamp {
@@ -142,16 +139,47 @@ final class SessionQuotaReader {
                 entry = CachedFile(stamp: stamp, snapshot: snapshot(at: url, size: stamp.size))
             }
             nextCache[url] = entry
-            guard let snapshot = entry.snapshot, snapshot.date <= now.addingTimeInterval(60) else { continue }
+            guard let snapshot = entry.snapshot, snapshot.date >= earliest,
+                  snapshot.date <= now.addingTimeInterval(60) else { continue }
             accounts.insert(snapshot.account)
             if newest.map({ snapshot.date > $0.date }) ?? true { newest = snapshot }
+            if snapshot.remaining.fiveHours.map({ $0 < 100 }) == true,
+               let reset = snapshot.resets.fiveHours, reset > snapshot.date,
+               usedWindow.map({ snapshot.date > $0.observedAt }) ?? true {
+                usedWindow = FiveHourWindowEvidence(observedAt: snapshot.date, reset: reset)
+            }
         }
         cache = nextCache
+        hasAccountConflict = accounts.count > 1
+        lastUsedFiveHourWindow = accounts.count == 1 ? usedWindow : nil
         guard accounts.count == 1, let newest else { return SessionQuota() }
         var remaining = newest.remaining
         if newest.resets.fiveHours.map({ $0 > now }) != true { remaining.fiveHours = nil }
         if newest.resets.weekly.map({ $0 > now }) != true { remaining.weekly = nil }
-        return SessionQuota(recordedAt: newest.date, remaining: remaining, resets: newest.resets)
+        return SessionQuota(account: newest.account, recordedAt: newest.date, remaining: remaining, resets: newest.resets)
+    }
+
+    private func recentFiles(since earliest: Date) -> [(URL, FileStamp)] {
+        // Codex keeps appending to the directory used when a session started.
+        guard let entries = manager.enumerator(at: root, includingPropertiesForKeys: Array(Self.fileKeys),
+                                               options: [.skipsHiddenFiles]) else { return [] }
+        var files: [(URL, FileStamp)] = []
+        while let url = entries.nextObject() as? URL {
+            guard let values = try? url.resourceValues(forKeys: Self.fileKeys),
+                  values.isSymbolicLink != true else {
+                entries.skipDescendants()
+                continue
+            }
+            if values.isDirectory == true {
+                if entries.level >= 4 { entries.skipDescendants() }
+                continue
+            }
+            guard entries.level == 4, url.lastPathComponent.hasPrefix("rollout-"), url.pathExtension == "jsonl",
+                  values.isRegularFile == true, let size = values.fileSize, size > 0,
+                  let modified = values.contentModificationDate, modified >= earliest else { continue }
+            files.append((url, FileStamp(size: size, modified: modified)))
+        }
+        return files
     }
 
     private func snapshot(at url: URL, size: Int) -> Snapshot? {

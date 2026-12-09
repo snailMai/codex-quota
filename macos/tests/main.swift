@@ -4,12 +4,33 @@ import ImageIO
 import AppKit
 import ApplicationServices
 
+var checkCount = 0
 func check(_ condition: @autoclosure () -> Bool, _ name: String) {
     guard condition() else {
         FileHandle.standardError.write(Data("Failed: \(name)\n".utf8))
         exit(1)
     }
+    checkCount += 1
 }
+
+func checkDisplayOptions() {
+    let suite = "com.snailmai.codex-quota.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    var options = DisplayOptions(defaults: defaults)
+    check(options.menuBar && options.inlineOverlay, "both quota displays are on by default")
+    for (menuBar, inlineOverlay) in [(true, false), (false, true), (false, false), (true, true)] {
+        options.menuBar = menuBar
+        options.inlineOverlay = inlineOverlay
+        options.save(to: defaults)
+        let restored = DisplayOptions(defaults: UserDefaults(suiteName: suite)!)
+        check(restored == options && restored.hasVisibleSurface == (menuBar || inlineOverlay),
+              "restore independent quota display settings \(menuBar)/\(inlineOverlay)")
+    }
+}
+
+checkDisplayOptions()
 
 let both = Quota(usageDescriptions: ["5-hour usage: 21% left. Weekly usage: 56% left"])
 check(both.fiveHours == 21 && both.weekly == 56, "Windows Usage description")
@@ -147,11 +168,11 @@ let five = Int(logNow.timeIntervalSince1970) + 7200
 let seven = Int(logNow.timeIntervalSince1970) + 259200
 func writeLog(_ name: String, account: String, source: String = "Codex Desktop",
               date: String = "2026-12-06T00:00:00.123Z", fiveUsed: Double = 24.5,
-              weeklyUsed: Double = 51) throws {
+              weeklyUsed: Double = 51, directory: URL = logDay) throws {
     let meta = #"{"type":"session_meta","payload":{"originator":"\#(source)","creator_account_id":"\#(account)"}}"#
     let event = #"{"type":"event_msg","timestamp":"\#(date)","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":10080,"resets_at":\#(seven),"used_percent":\#(weeklyUsed)},"secondary":{"window_minutes":300,"resets_at":\#(five),"used_percent":\#(fiveUsed)}}}}"#
     try (meta + "\n" + event + "\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"")
-        .write(to: logDay.appendingPathComponent("rollout-" + name + ".jsonl"), atomically: true, encoding: .utf8)
+        .write(to: directory.appendingPathComponent("rollout-" + name + ".jsonl"), atomically: true, encoding: .utf8)
 }
 try writeLog("desktop", account: "one")
 try writeLog("terminal", account: "two", source: "codex-tui")
@@ -181,14 +202,61 @@ try writeLog("desktop-later", account: "one", date: "2026-12-06T00:00:03Z", five
 let invalidUsage = sessionReader.read(now: logNow.addingTimeInterval(4), calendar: utc)
 check(invalidUsage.remaining.fiveHours == nil && invalidUsage.remaining.weekly == 0,
       "reject an invalid percentage and preserve a valid zero")
+let oldDay = logs.appendingPathComponent("2026/11/01", isDirectory: true)
+try FileManager.default.createDirectory(at: oldDay, withIntermediateDirectories: true)
+try writeLog("long-running", account: "one", date: "2026-12-06T00:00:05Z", fiveUsed: 20,
+             weeklyUsed: 14, directory: oldDay)
+try writeLog("stale-other", account: "other-account", date: "2026-12-03T00:00:00Z", directory: oldDay)
+let crossDay = sessionReader.read(now: logNow.addingTimeInterval(6), calendar: utc)
+check(crossDay.remaining.fiveHours == 80 && crossDay.remaining.weekly == 86 && crossDay.resets == reset,
+      "read current quotas from an older session directory and ignore stale events from a different account")
+try writeLog("long-running", account: "one", date: "2026-12-06T00:00:07Z", fiveUsed: 30,
+             weeklyUsed: 25, directory: oldDay)
+let crossDayUpdate = sessionReader.read(now: logNow.addingTimeInterval(8), calendar: utc)
+check(crossDayUpdate.remaining.fiveHours == 70 && crossDayUpdate.remaining.weekly == 75,
+      "refresh the cached result when an older session is written to again")
 try writeLog("other", account: "other-account")
-check(sessionReader.read(now: logNow, calendar: utc) == SessionQuota(), "suppress ambiguous accounts")
+check(sessionReader.read(now: logNow, calendar: utc) == SessionQuota() && sessionReader.hasAccountConflict,
+      "suppress ambiguous accounts and distinguish them from missing session data")
 let labels = reset.labels(now: logNow)
 check(labels.fiveHours.range(of: #"^\d{2}:\d{2}$"#, options: .regularExpression) != nil
       && labels.weekly.range(of: #"^\d{2}/\d{2} \d{2}:\d{2}$"#, options: .regularExpression) != nil,
       "format both reset dates independently from a live percentage")
 check(reset.labels(now: Date(timeIntervalSince1970: Double(five))).fiveHours == "--",
       "the view stops displaying a cached time when that window expires")
+let due = Date(timeIntervalSince1970: Double(five))
+let expired = SessionQuota(account: "one", recordedAt: logNow, resets: reset)
+let newerReset = due.addingTimeInterval(3600)
+var refresh = QuotaRefreshCache(account: "one")
+let fiveAM = logNow.addingTimeInterval(5 * 3600)
+check(!refresh.hasAttemptedCurrentSlot(at: logNow, calendar: utc), "the first calendar slot can query")
+refresh.lastAttemptAt = fiveAM.addingTimeInterval(-60)
+check(refresh.hasAttemptedCurrentSlot(at: fiveAM.addingTimeInterval(-1), calendar: utc),
+      "a catch-up run consumes the latest calendar slot")
+check(!refresh.hasAttemptedCurrentSlot(at: fiveAM, calendar: utc), "05:00 starts a new calendar slot")
+refresh.lastAttemptAt = logNow.addingTimeInterval(20 * 3600)
+check(refresh.hasAttemptedCurrentSlot(at: logNow.addingTimeInterval(24 * 3600 - 1), calendar: utc)
+      && !refresh.hasAttemptedCurrentSlot(at: logNow.addingTimeInterval(24 * 3600), calendar: utc),
+      "midnight starts a new slot after 20:00")
+let legacyCache = try JSONDecoder().decode(QuotaRefreshCache.self,
+    from: Data(#"{"account":"one","attemptedReset":100}"#.utf8))
+check(!legacyCache.hasAttemptedCurrentSlot(at: logNow, calendar: utc),
+      "a prior reset-based attempt does not consume a calendar slot")
+refresh.reading = QuotaRefreshCache.Reading(fetchedAt: due, fiveHours: .init(remaining: 96, reset: newerReset),
+                                           weekly: .init(remaining: 43, reset: reset.weekly))
+let merged = refresh.merge(into: expired, now: due)
+check(merged.remaining.fiveHours == 96 && merged.remaining.weekly == 43 && merged.resets.fiveHours == newerReset,
+      "the float can show new percentages and reset times from the scheduled cache")
+check(refresh.merge(into: expired, now: newerReset).remaining.fiveHours == nil,
+      "a cached five-hour window cannot outlive its reset")
+let anotherAccount = SessionQuota(account: "other", recordedAt: logNow, resets: reset)
+check(refresh.merge(into: anotherAccount, now: due) == anotherAccount,
+      "scheduled results never cross workspaces")
+var newestLocal = initial
+newestLocal.recordedAt = due.addingTimeInterval(1)
+newestLocal.resets.fiveHours = newerReset
+check(refresh.merge(into: newestLocal, now: due.addingTimeInterval(1)) == newestLocal,
+      "valid newer native data still takes priority in the float")
 let worstWeekly = "Weekly · 100% 12/31 23:59"
 let widest = "◌ 5-hour · 100% 23:59  --  ◌ " + worstWeekly
 check((widest as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .medium)]).width < 286,
@@ -210,10 +278,12 @@ if CommandLine.arguments.count > 3 {
 var hover = PopupWatch()
 check(!hover.shouldRead(in: window, at: 0), "OCR does not start at pointer entry")
 check(hover.shouldRead(in: window, at: 1), "OCR can start after hovering without a local reading")
-check(!hover.shouldRead(in: window, at: 10), "OCR does not repeat on a stationary pointer")
+check(!hover.shouldRead(in: window, at: 2, ready: false), "OCR waits while a local read or cooldown is pending")
+check(hover.shouldRead(in: window, at: 3), "OCR retries once during the same hover")
+check(!hover.shouldRead(in: window, at: 10), "OCR stops after the bounded retry")
 check(!hover.shouldRead(in: nil, at: 11), "leaving the area cancels the hover")
 check(!hover.shouldRead(in: window, at: 12) && hover.shouldRead(in: window, at: 13),
-      "entering again permits another one-shot read")
+      "entering again restores the capture budget")
 
 let helper = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_TEST_DIR"]!)
     .appendingPathComponent("CodexQuotaOCR")
@@ -265,6 +335,18 @@ if CommandLine.arguments.count > 2 {
           "quick text recognition only returns a clear placement left of the model")
 }
 let axFrame = CGRect(x: 310, y: 420, width: 286, height: 22)
+let axWindow = CGRect(x: 0, y: 0, width: 900, height: 600)
+var placementState = AccessibilityPlacement()
+placementState.update(frame: nil, inside: axWindow, at: 1)
+check(placementState.footer == .unavailable, "a missing initial AX placement enables fallback immediately")
+placementState.update(frame: axFrame, inside: axWindow, at: 2)
+placementState.update(frame: nil, inside: axWindow, at: 2.65)
+check(placementState.footer == .positioned(axFrame), "keep a verified position through a brief AX miss")
+placementState.update(frame: nil, inside: axWindow, at: 3.5)
+check(placementState.footer == .unavailable, "fallback becomes available after sustained AX failure")
+placementState.update(frame: axFrame, inside: axWindow, at: 4)
+placementState.update(frame: nil, inside: nil, at: 4.1)
+check(placementState.footer == .unavailable, "discard AX placement immediately when the window is gone")
 let calibrationFrame = axFrame.offsetBy(dx: -10, dy: 0)
 let screenshotFrame = axFrame.offsetBy(dx: -30, dy: 0)
 let locatedByAX = FooterRoute(accessibility: .positioned(axFrame), calibrated: calibrationFrame,
@@ -294,4 +376,4 @@ check(!DesktopReader.isModelControl(role: kAXPopUpButtonRole, names: ["permissio
       "an unrelated pop-up button cannot be used as the model anchor")
 check(!DesktopReader.isModelControl(role: kAXStaticTextRole, names: ["gpt-6.2 sol high"]),
       "a model name in a text label cannot be used as the model anchor")
-print("60 macOS checks passed")
+print("\(checkCount) macOS checks passed")

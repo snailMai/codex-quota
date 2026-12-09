@@ -30,8 +30,8 @@ app="$stage/Codex Quota.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
 sed "s/@VERSION@/$version/g" macos/Info.plist > "$app/Contents/Info.plist"
 swiftc -O -enable-bare-slash-regex -target arm64-apple-macos14.0 \
-    macos/Quota.swift macos/SessionQuota.swift macos/DesktopReader.swift macos/PopupCapture.swift \
-    macos/CaptureSchedule.swift macos/OCRProcess.swift macos/main.swift \
+    macos/Quota.swift macos/SessionQuota.swift macos/QuotaRefreshCache.swift macos/DesktopReader.swift macos/PopupCapture.swift \
+    macos/CaptureSchedule.swift macos/DisplayOptions.swift macos/OCRProcess.swift macos/main.swift \
     -o "$app/Contents/MacOS/CodexQuota"
 swiftc -O -enable-bare-slash-regex -target arm64-apple-macos14.0 \
     macos/Quota.swift macos/OCRProcess.swift macos/PopupQuota.swift macos/FooterPlacement.swift macos/ocr/main.swift \

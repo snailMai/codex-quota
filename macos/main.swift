@@ -3,23 +3,26 @@ import ApplicationServices
 import OSLog
 
 final class QuotaApplication: NSObject, NSApplicationDelegate {
+    private struct MenuBar {
+        let item: NSStatusItem
+        let status: NSMenuItem
+        let lastRead: NSMenuItem
+        let accessibility: NSMenuItem
+        let screenCapture: NSMenuItem
+        let calibration: NSMenuItem
+    }
+
     private let codexIdentifier = "com.openai.codex"
     private let log = Logger(subsystem: "com.snailmai.codex-quota", category: "desktop")
     private let worker = DispatchQueue(label: "com.snailmai.codex-quota.reader", qos: .utility)
     private let reader = DesktopReader()
     private let size = CGSize(width: 286, height: 22)
     private let sessionReader = SessionQuotaReader()
-    private var panel: NSPanel!
-    private var label: NSTextField!
-    private var item: NSStatusItem!
-    private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let permission = NSMenuItem(title: "启用辅助功能…", action: #selector(requestPermission),
-                                        keyEquivalent: "")
-    private let screenPermission = NSMenuItem(title: "启用屏幕读取…", action: #selector(requestScreenPermission),
-                                              keyEquivalent: "")
-    private let lastReadItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let calibrationItem = NSMenuItem(title: "定位模型按钮左侧…", action: #selector(beginCalibration),
-                                              keyEquivalent: "")
+    private var panel: NSPanel?
+    private var label: NSTextField?
+    private var menuBar: MenuBar?
+    private var displayOptions = DisplayOptions()
+    private var displaySettingsOpen = false
     private var timer: Timer?
     private var lastQuotaRead = -Double.infinity
     private var visiblePID: pid_t?
@@ -36,11 +39,11 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     private var footerInFlight = false
     private var nextFooterRead: TimeInterval = 0
     private var nextWindowFallback: TimeInterval = 0
-    private var placementWindow: CGRect?
+    private var placementWindow: CodexWindow?
     private var placementGeneration = 0
     private var visualFrame: CGRect?
     private var footerProbe: FooterProbe?
-    private var accessibilityFooter: AccessibilityFooter = .waiting
+    private var accessibilityPlacement = AccessibilityPlacement()
     private var accessibilityTrusted = false
     private var calibratedFrame: CGRect?
     private var calibration: CalibratedFooter?
@@ -61,33 +64,104 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        (panel, label) = makePanel(size: size)
         if let data = UserDefaults.standard.data(forKey: calibrationKey) {
             calibration = try? JSONDecoder().decode(CalibratedFooter.self, from: data)
         }
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        item.button?.setAccessibilityLabel("Codex Quota")
-        let menu = NSMenu()
-        menu.addItem(status)
-        menu.addItem(lastReadItem)
-        permission.target = self
-        menu.addItem(permission)
-        screenPermission.target = self
-        menu.addItem(screenPermission)
-        calibrationItem.target = self
-        menu.addItem(calibrationItem)
-        menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出 Codex Quota", action: #selector(quitApp), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
-        item.menu = menu
-
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(frontmostChanged), name: NSWorkspace.didActivateApplicationNotification,
             object: nil)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] _ in self?.tick() }
+        applyDisplayOptions()
+        if !displayOptions.hasVisibleSurface {
+            DispatchQueue.main.async { [weak self] in self?.showDisplaySettings() }
+        }
+    }
+
+    private func makeMenuBar() -> MenuBar {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        item.button?.setAccessibilityLabel("Codex Quota")
+        let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let lastRead = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let accessibility = NSMenuItem(title: "启用辅助功能…", action: #selector(requestPermission), keyEquivalent: "")
+        let screenCapture = NSMenuItem(title: "启用屏幕读取…", action: #selector(requestScreenPermission), keyEquivalent: "")
+        let calibration = NSMenuItem(title: "定位模型按钮左侧…", action: #selector(beginCalibration), keyEquivalent: "")
+        let settings = NSMenuItem(title: "显示设置…", action: #selector(showDisplaySettings), keyEquivalent: "")
+        let quit = NSMenuItem(title: "退出 Codex Quota", action: #selector(quitApp), keyEquivalent: "q")
+        let menu = NSMenu()
+        menu.addItem(status)
+        menu.addItem(lastRead)
+        for action in [settings, accessibility, screenCapture, calibration] {
+            action.target = self
+            menu.addItem(action)
+        }
+        menu.addItem(.separator())
+        quit.target = self
+        menu.addItem(quit)
+        item.menu = menu
+        return MenuBar(item: item, status: status, lastRead: lastRead,
+                       accessibility: accessibility, screenCapture: screenCapture, calibration: calibration)
+    }
+
+    private func applyDisplayOptions() {
+        if displayOptions.menuBar, menuBar == nil {
+            menuBar = makeMenuBar()
+        } else if !displayOptions.menuBar, let menuBar {
+            NSStatusBar.system.removeStatusItem(menuBar.item)
+            self.menuBar = nil
+        }
+        menuBar?.calibration.isHidden = !displayOptions.inlineOverlay
+        if !displayOptions.inlineOverlay {
+            panel?.orderOut(nil)
+            panel = nil
+            label = nil
+            renderedLine = nil
+            currentPlacement = ""
+            accessibilityPlacement = AccessibilityPlacement()
+            calibratedFrame = nil
+            clearVisualFooter()
+        }
+        guard displayOptions.hasVisibleSurface else {
+            timer?.invalidate()
+            timer = nil
+            sessionPID = nil
+            reset()
+            return
+        }
+        if timer == nil {
+            timer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] _ in self?.tick() }
+        }
         tick()
+    }
+
+    @objc private func showDisplaySettings() {
+        guard !displaySettingsOpen else { return }
+        displaySettingsOpen = true
+        defer { displaySettingsOpen = false }
+
+        let menuBar = NSButton(checkboxWithTitle: "在 macOS 菜单栏显示额度", target: nil, action: nil)
+        menuBar.state = displayOptions.menuBar ? .on : .off
+        let inline = NSButton(checkboxWithTitle: "在 ChatGPT 输入框旁显示额度", target: nil, action: nil)
+        inline.state = displayOptions.inlineOverlay ? .on : .off
+        let fields = NSStackView(views: [menuBar, inline])
+        fields.orientation = .vertical
+        fields.alignment = .leading
+        fields.spacing = 8
+        fields.frame = CGRect(origin: .zero, size: fields.fittingSize)
+
+        let alert = NSAlert()
+        alert.messageText = "显示设置"
+        alert.informativeText = "关闭菜单栏后，再次打开 Codex Quota.app 可回到此设置。"
+        alert.accessoryView = fields
+        alert.addButton(withTitle: "应用")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        displayOptions.menuBar = menuBar.state == .on
+        displayOptions.inlineOverlay = inline.state == .on
+        displayOptions.save()
+        placementGeneration += 1
+        lastQuotaRead = -.infinity
+        applyDisplayOptions()
     }
 
     private func makePanel(size: CGSize) -> (NSPanel, NSTextField) {
@@ -132,12 +206,16 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if calibration == nil { beginCalibration() }
+        if !displayOptions.menuBar {
+            showDisplaySettings()
+        } else if displayOptions.inlineOverlay, calibration == nil {
+            beginCalibration()
+        }
         return false
     }
 
     @objc private func beginCalibration() {
-        guard !calibrationPending else { return }
+        guard displayOptions.inlineOverlay, !calibrationPending else { return }
         calibrationPending = true
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -156,10 +234,11 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
 
     private func finishCalibration() {
         calibrationPending = false
-        guard let active = NSWorkspace.shared.frontmostApplication, active.bundleIdentifier == codexIdentifier,
+        guard displayOptions.inlineOverlay, let active = NSWorkspace.shared.frontmostApplication,
+              active.bundleIdentifier == codexIdentifier,
               let window = PopupCapture.foregroundWindow(pid: active.processIdentifier),
               let point = CGEvent(source: nil)?.location,
-              let newCalibration = CalibratedFooter(pointer: point, window: window, size: size) else {
+              let newCalibration = CalibratedFooter(pointer: point, window: window.frame, size: size) else {
             log.notice("Calibration: target-unavailable")
             updateStatus("定位未保存。请切回 Codex 并指向模型按钮左边缘后重试", code: "calibration-target-unavailable")
             return
@@ -174,17 +253,18 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
 
     @objc private func frontmostChanged() {
         if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != codexIdentifier {
-            panel.orderOut(nil)
+            panel?.orderOut(nil)
         }
         tick()
     }
 
     private func tick() {
+        guard displayOptions.hasVisibleSurface else { return }
         let trusted = AXIsProcessTrusted()
         let mayCapture = CGPreflightScreenCaptureAccess()
         if trusted != accessibilityTrusted {
             accessibilityTrusted = trusted
-            accessibilityFooter = .waiting
+            accessibilityPlacement = AccessibilityPlacement()
             placementGeneration += 1
             lastQuotaRead = -.infinity
         }
@@ -193,8 +273,8 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             permissionState = permissions
             log.notice("Permissions: \(permissions, privacy: .public)")
         }
-        permission.isHidden = trusted
-        screenPermission.isHidden = mayCapture
+        menuBar?.accessibility.isHidden = trusted
+        menuBar?.screenCapture.isHidden = mayCapture
         if let popup = popupReading, Date().timeIntervalSince(popup.date) >= 600
             || NSRunningApplication(processIdentifier: popup.pid) == nil {
             popupReading = nil
@@ -227,16 +307,17 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         if window != placementWindow {
             placementWindow = window
             placementGeneration += 1
-            accessibilityFooter = .waiting
+            accessibilityPlacement = AccessibilityPlacement()
+            popupWatch = PopupWatch()
             clearVisualFooter()
         }
-        if !trusted { accessibilityFooter = .unavailable }
-        calibratedFrame = window.flatMap { calibration?.frame(in: $0, size: self.size) }
+        let needsPlacement = displayOptions.inlineOverlay
+        calibratedFrame = needsPlacement ? window.flatMap { calibration?.frame(in: $0.frame, size: self.size) } : nil
         if mayCapture {
             let awaitingLocalSources = sessionReadInFlight && sessionQuota.recordedAt == nil
                 || (trusted && (!lastQuotaRead.isFinite || (inFlight && quota == Quota())))
-            readPopup(pid: pid, window: awaitingLocalSources ? nil : window)
-            if let window, footerRoute.shouldCapture { locateFooter(pid: pid, window: window) }
+            readPopup(pid: pid, window: window, awaitingLocalSources: awaitingLocalSources)
+            if needsPlacement, let window, footerRoute.shouldCapture { locateFooter(pid: pid, window: window) }
         } else {
             popupWatch = PopupWatch()
             clearVisualFooter()
@@ -253,13 +334,14 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         guard !inFlight else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let refresh = now - lastQuotaRead >= 5
+        guard refresh || needsPlacement else { return }
         inFlight = true
         let size = size
         let generation = placementGeneration
         worker.async { [weak self] in
             guard let self else { return }
             let result = self.reader.read(pid: pid, size: size, refreshQuota: refresh,
-                                          needsPlacement: true)
+                                          needsPlacement: needsPlacement)
             DispatchQueue.main.async {
                 self.inFlight = false
                 guard self.visiblePID == pid, self.placementGeneration == generation,
@@ -271,12 +353,12 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     }
 
     private func reset() {
-        panel.orderOut(nil)
+        panel?.orderOut(nil)
         if visiblePID != nil { placementGeneration += 1 }
         visiblePID = nil
         lastQuotaRead = -.infinity
         quota = Quota()
-        accessibilityFooter = .waiting
+        accessibilityPlacement = AccessibilityPlacement()
         calibratedFrame = nil
         placementWindow = nil
         clearVisualFooter()
@@ -291,14 +373,20 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     }
 
     private var footerRoute: FooterRoute {
-        FooterRoute(accessibility: accessibilityFooter, calibrated: calibratedFrame, visual: visualFrame)
+        FooterRoute(accessibility: accessibilityTrusted ? accessibilityPlacement.footer : .unavailable,
+                    calibrated: calibratedFrame, visual: visualFrame)
     }
 
     private var visibleQuota: Quota {
-        let fallback = sessionQuota.percentages(popup: popupReading?.quota ?? Quota(), popupDate: popupReading?.date)
+        let now = Date()
+        let fallback = sessionQuota.percentages(popup: popupReading?.quota ?? Quota(), popupDate: popupReading?.date, now: now)
+        let fiveHoursExpired = sessionQuota.resets.fiveHours.map { $0 <= now } == true
+        let weeklyExpired = sessionQuota.resets.weekly.map { $0 <= now } == true
         var current = quota
-        current.fiveHours = current.fiveHours ?? fallback.fiveHours
-        current.weekly = current.weekly ?? fallback.weekly
+        current.fiveHours = sessionQuota.fiveHoursFromRefresh || fiveHoursExpired
+            ? fallback.fiveHours : current.fiveHours ?? fallback.fiveHours
+        current.weekly = sessionQuota.weeklyFromRefresh || weeklyExpired
+            ? fallback.weekly : current.weekly ?? fallback.weekly
         return current
     }
 
@@ -309,12 +397,17 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         nextSessionRead = now + 5
         worker.async { [weak self] in
             guard let self else { return }
-            let result = self.sessionReader.read()
+            let local = self.sessionReader.read()
+            let result = QuotaRefreshCache.load()?.merge(into: local) ?? local
             DispatchQueue.main.async {
                 self.sessionReadInFlight = false
                 guard self.sessionPID == pid else { return }
                 if self.sessionQuota != result, result.remaining != Quota() {
-                    self.log.notice("Quota: session-log-refreshed")
+                    if result.fiveHoursFromRefresh || result.weeklyFromRefresh {
+                        self.log.notice("Quota: scheduled-refresh-cache")
+                    } else {
+                        self.log.notice("Quota: session-log-refreshed")
+                    }
                 }
                 self.sessionQuota = result
                 self.updateMenuBar()
@@ -330,21 +423,22 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     }
 
     private func updateMenuBar() {
-        let visible = visibleQuota
-        let text = "5-hour \(Quota.text(visible.fiveHours)) · Weekly \(Quota.text(visible.weekly))"
-        let rows = quotaRows(visible)
-        item.button?.title = text
-        item.button?.toolTip = rows.0 + "  |  " + rows.1
-        let fromLog = sessionQuota.remaining != Quota()
-        let logDate = fromLog ? sessionQuota.recordedAt : nil
-        let popupDate = popupReading?.date
-        let date = [logDate, popupDate].compactMap { $0 }.max()
-        lastReadItem.isHidden = quota != Quota() || date == nil
-        if let date {
-            let source = date == logDate ? "本机会话更新于 " : "弹层读取于 "
-            lastReadItem.title = source + date.formatted(date: .abbreviated, time: .shortened)
+        if let menuBar {
+            let visible = visibleQuota
+            let rows = quotaRows(visible)
+            menuBar.item.button?.title = "5-hour \(Quota.text(visible.fiveHours)) · Weekly \(Quota.text(visible.weekly))"
+            menuBar.item.button?.toolTip = rows.0 + "  |  " + rows.1
+            let logDate = sessionQuota.remaining != Quota() ? sessionQuota.recordedAt : nil
+            let popupDate = popupReading?.date
+            let date = [logDate, popupDate].compactMap { $0 }.max()
+            menuBar.lastRead.isHidden = quota != Quota() || date == nil
+            if let date {
+                let fromRefresh = sessionQuota.fiveHoursFromRefresh || sessionQuota.weeklyFromRefresh
+                let source = date == logDate ? (fromRefresh ? "定时查询于 " : "本机会话更新于 ") : "弹层读取于 "
+                menuBar.lastRead.title = source + date.formatted(date: .abbreviated, time: .shortened)
+            }
+            if visible != Quota() { menuBar.status.title = rows.0 + "  |  " + rows.1 }
         }
-        if visible != Quota() { status.title = rows.0 + "  |  " + rows.1 }
         let times = sessionQuota.resets.labels()
         let state = "five=\(times.fiveHours != "--") weekly=\(times.weekly != "--")"
         if state != resetDisplay {
@@ -353,19 +447,16 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func readPopup(pid: pid_t, window: CGRect?) {
+    private func readPopup(pid: pid_t, window: CodexWindow?, awaitingLocalSources: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
         let current = visibleQuota
         let candidate = current.fiveHours == nil || current.weekly == nil
             ? window.flatMap(PopupCapture.candidate(in:)) : nil
-        if candidate == nil {
-            _ = popupWatch.shouldRead(in: nil, at: now)
-            return
-        }
-        guard !popupInFlight, !footerInFlight, now >= nextPopupRead, let candidate,
-              popupWatch.shouldRead(in: candidate.window, at: now) else { return }
+        let ready = !awaitingLocalSources && !popupInFlight && !footerInFlight && now >= nextPopupRead
+        guard popupWatch.shouldRead(in: candidate?.window.frame, at: now, ready: ready), let candidate else { return }
         popupInFlight = true
         nextPopupRead = now + 2
+        let generation = placementGeneration
         Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .utility) {
                 do { return .success(try await candidate.read(pid: pid)) as Result<Quota?, Error> }
@@ -373,7 +464,8 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             }.value
             guard let self else { return }
             self.popupInFlight = false
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+            guard self.placementGeneration == generation, CGPreflightScreenCaptureAccess(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   PopupCapture.foregroundWindow(pid: pid) == candidate.window else { return }
             switch result {
             case .success(let value?):
@@ -393,7 +485,7 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func locateFooter(pid: pid_t, window: CGRect) {
+    private func locateFooter(pid: pid_t, window: CodexWindow) {
         let now = ProcessInfo.processInfo.systemUptime
         guard !popupInFlight, !footerInFlight, now >= nextFooterRead else { return }
         footerInFlight = true
@@ -409,11 +501,11 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
                    current.pixels == priorProbe.pixels {
                     return nil
                 }
-                let result = await PopupCapture.locateFooter(pid: pid, window: window, size: size,
+                let result = await PopupCapture.locateFooter(pid: pid, window: window.frame, size: size,
                                                             allowWindowFallback: allowWindowFallback)
                 guard let frame = result.frame else { return (result, nil) }
                 let strip = CGRect(x: frame.minX, y: frame.midY - 24,
-                                   width: window.maxX - frame.minX, height: 48).integral
+                                   width: window.frame.maxX - frame.minX, height: 48).integral
                 let probe = await PopupCapture.probeFooter(pid: pid, region: strip)
                 return (result, probe)
             }.value
@@ -443,21 +535,20 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     }
 
     private func display(_ result: DesktopSnapshot) {
+        let now = ProcessInfo.processInfo.systemUptime
         if result.quotaRefreshed {
             quota = result.quota
-            lastQuotaRead = ProcessInfo.processInfo.systemUptime
+            lastQuotaRead = now
         }
-        if let frame = result.frame, placementWindow.map({ $0.insetBy(dx: -2, dy: -2).contains(frame) }) != false {
-            accessibilityFooter = .positioned(frame)
-            clearVisualFooter()
-        } else {
-            accessibilityFooter = .unavailable
-        }
-        let accessibilityState = "window=\(result.windowFound) model=\(result.modelFound) editor=\(result.editorFound)"
-            + " scanComplete=\(result.scanComplete) positioned=\(accessibilityFooter != .unavailable)"
-        if result.quotaRefreshed, accessibilityState != accessibilityFooterState {
-            accessibilityFooterState = accessibilityState
-            log.notice("Accessibility placement: \(accessibilityState, privacy: .public)")
+        if displayOptions.inlineOverlay {
+            accessibilityPlacement.update(frame: result.frame, inside: placementWindow?.frame, at: now)
+            if case .positioned = accessibilityPlacement.footer { clearVisualFooter() }
+            let accessibilityState = "window=\(result.windowFound) model=\(result.modelFound) editor=\(result.editorFound)"
+                + " scanComplete=\(result.scanComplete) positioned=\(accessibilityPlacement.footer != .unavailable)"
+            if result.quotaRefreshed, accessibilityState != accessibilityFooterState {
+                accessibilityFooterState = accessibilityState
+                log.notice("Accessibility placement: \(accessibilityState, privacy: .public)")
+            }
         }
         renderPanel()
         let visible = visibleQuota
@@ -475,15 +566,19 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
                 updateStatus("暂未在扫描范围内找到 Usage", code: "usage-scan-incomplete")
             }
         } else if haveQuota {
-            let suffix = panel.isVisible ? "" : " · 等待输入框可用空间"
+            let waitingForPlacement = displayOptions.inlineOverlay && panel?.isVisible != true
+            let suffix = waitingForPlacement ? " · 等待输入框可用空间" : ""
             updateStatus(rows.0 + "  |  " + rows.1 + suffix,
-                         code: panel.isVisible ? "available" : "placement-unavailable")
+                         code: waitingForPlacement ? "placement-unavailable" : "available")
         }
     }
 
     private func renderPanel() {
+        guard displayOptions.inlineOverlay else { return }
         let path: String
         if let (frame, source) = footerRoute.anchor, let primaryScreen = NSScreen.screens.first {
+            if panel == nil { (panel, label) = makePanel(size: size) }
+            guard let panel, let label else { return }
             let point = CGPoint(x: frame.minX, y: primaryScreen.frame.maxY - frame.maxY)
             let target = CGRect(origin: point, size: frame.size)
             if panel.frame != target {
@@ -515,7 +610,7 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
                 path = "panel-hidden"
             }
         } else {
-            panel.orderOut(nil)
+            panel?.orderOut(nil)
             path = "waiting-for-model"
         }
         if path != currentPlacement {
@@ -525,7 +620,7 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatus(_ title: String, code: String) {
-        status.title = title
+        menuBar?.status.title = title
         if code != currentStatus {
             currentStatus = code
             log.notice("State: \(code, privacy: .public)")

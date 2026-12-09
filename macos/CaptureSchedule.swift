@@ -7,6 +7,20 @@ enum AccessibilityFooter: Equatable {
     case positioned(CGRect)
 }
 
+struct AccessibilityPlacement {
+    private(set) var footer: AccessibilityFooter = .waiting
+    private var confirmedAt = -Double.infinity
+
+    mutating func update(frame: CGRect?, inside window: CGRect?, at now: TimeInterval) {
+        if let frame, window?.insetBy(dx: -2, dy: -2).contains(frame) == true {
+            footer = .positioned(frame)
+            confirmedAt = now
+        } else if window == nil || now - confirmedAt >= 1.5 {
+            footer = .unavailable
+        }
+    }
+}
+
 struct FooterRoute {
     enum Source: String {
         case accessibility, calibrated, ocr
@@ -32,9 +46,9 @@ struct FooterRoute {
 struct PopupWatch {
     private var window: CGRect?
     private var enteredAt: TimeInterval?
-    private var attempted = false
+    private var attempts = 0
 
-    mutating func shouldRead(in candidate: CGRect?, at now: TimeInterval) -> Bool {
+    mutating func shouldRead(in candidate: CGRect?, at now: TimeInterval, ready: Bool = true) -> Bool {
         guard let candidate else {
             self = PopupWatch()
             return false
@@ -42,10 +56,10 @@ struct PopupWatch {
         if window != candidate {
             window = candidate
             enteredAt = now
-            attempted = false
+            attempts = 0
         }
-        guard !attempted, let enteredAt, now - enteredAt >= 0.6 else { return false }
-        attempted = true
+        guard ready, attempts < 2, let enteredAt, now - enteredAt >= 0.6 else { return false }
+        attempts += 1
         return true
     }
 }

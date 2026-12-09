@@ -42,14 +42,17 @@ final class DesktopReader {
         let readQuota = refreshQuota || !sameWindow
         if !sameWindow { anchor = nil }
         if !readQuota, !needsPlacement { return DesktopSnapshot(windowFound: true) }
-        if !readQuota, let anchor, let model = bounds(anchor.model), let editor = bounds(anchor.editor),
-           let target = frame(model: anchor.model, modelFrame: model, editorFrame: editor,
-                              window: window, windowFrame: windowFrame, pid: pid, size: size,
-                              leftBoundary: anchor.leftControl.flatMap(bounds)?.minX) {
-            return DesktopSnapshot(frame: target, windowFound: true, modelFound: true, editorFound: true)
+        var target: CGRect?
+        if needsPlacement, let anchor, let model = bounds(anchor.model), let editor = bounds(anchor.editor) {
+            target = frame(model: anchor.model, modelFrame: model, editorFrame: editor,
+                           window: window, windowFrame: windowFrame, pid: pid, size: size,
+                           leftBoundary: anchor.leftControl.flatMap(bounds)?.minX)
         }
+        let findAnchor = needsPlacement && target == nil
+        var snapshot = DesktopSnapshot(frame: target, windowFound: true, modelFound: target != nil,
+                                       editorFound: target != nil, quotaRefreshed: readQuota)
+        if !readQuota && !findAnchor { return snapshot }
 
-        var snapshot = DesktopSnapshot(windowFound: true, quotaRefreshed: readQuota)
         var editors: [(AXUIElement, CGRect)] = []
         var models: [(AXUIElement, CGRect)] = []
         var contextControls: [(AXUIElement, CGRect)] = []
@@ -74,10 +77,10 @@ final class DesktopReader {
             if Self.modelButtonRoles.contains(role) || role == kAXImageRole {
                 let values = batch(element, labels).compactMap { $0 as? String }
                 let names = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                if needsPlacement, Self.isModelControl(role: role, names: names), let frame = bounds(element) {
+                if findAnchor, Self.isModelControl(role: role, names: names), let frame = bounds(element) {
                     models.append((element, frame))
                 }
-                if needsPlacement, names.contains(where: { name in
+                if findAnchor, names.contains(where: { name in
                     Self.contextPrefixes.contains(where: name.hasPrefix)
                 }), let frame = bounds(element) {
                     contextControls.append((element, frame))
@@ -93,11 +96,11 @@ final class DesktopReader {
                 continue
             }
             if role == kAXTextAreaRole {
-                if needsPlacement, let frame = bounds(element), frame.width >= 140 { editors.append((element, frame)) }
+                if findAnchor, let frame = bounds(element), frame.width >= 140 { editors.append((element, frame)) }
                 continue
             }
             if role == kAXTextFieldRole, identifier?.localizedCaseInsensitiveContains("composer") == true {
-                if needsPlacement, let frame = bounds(element), frame.width >= 140 { editors.append((element, frame)) }
+                if findAnchor, let frame = bounds(element), frame.width >= 140 { editors.append((element, frame)) }
                 continue
             }
             pending.append(contentsOf: children(element).reversed())
@@ -105,6 +108,7 @@ final class DesktopReader {
 
         snapshot.scanComplete = cursor == pending.count
         snapshot.quota = Quota(usageDescriptions: descriptions)
+        guard findAnchor else { return snapshot }
         snapshot.modelFound = !models.isEmpty
         snapshot.editorFound = !editors.isEmpty
         anchor = nil

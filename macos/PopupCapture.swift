@@ -7,33 +7,41 @@ struct FooterProbe {
     let pixels: Data
 }
 
+struct CodexWindow: Equatable {
+    let id: CGWindowID
+    let frame: CGRect
+}
+
 struct PopupCapture {
     let point: CGPoint
-    let window: CGRect
+    let window: CodexWindow
 
-    static func candidate(in frame: CGRect) -> PopupCapture? {
+    static func candidate(in window: CodexWindow) -> PopupCapture? {
+        let frame = window.frame
         guard let point = CGEvent(source: nil)?.location,
               frame.contains(point),
               point.x - frame.minX <= 240, frame.maxY - point.y <= 200 else { return nil }
-        return PopupCapture(point: point, window: frame)
+        return PopupCapture(point: point, window: window)
     }
 
-    static func foregroundWindow(pid: pid_t) -> CGRect? {
+    static func foregroundWindow(pid: pid_t) -> CodexWindow? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                  kCGNullWindowID) as? [[String: Any]] ?? []
-        return windows.lazy.compactMap { window -> CGRect? in
+        return windows.lazy.compactMap { window -> CodexWindow? in
             guard window[kCGWindowOwnerPID as String] as? Int == Int(pid),
                   window[kCGWindowLayer as String] as? Int == 0,
+                  let id = window[kCGWindowNumber as String] as? CGWindowID,
                   let data = window[kCGWindowBounds as String] as? [String: Any],
                   let frame = CGRect(dictionaryRepresentation: data as CFDictionary),
                   frame.width >= 400, frame.height >= 280 else { return nil }
-            return frame
+            return CodexWindow(id: id, frame: frame)
         }.first
     }
 
     func read(pid: pid_t) async throws -> Quota? {
-        let region = CGRect(x: window.minX, y: window.maxY - 470,
-                            width: min(window.width, 670), height: 470).intersection(window)
+        let frame = window.frame
+        let region = CGRect(x: frame.minX, y: frame.maxY - 470,
+                            width: min(frame.width, 670), height: 470).intersection(frame)
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         if let quota = try await recognizePopup(pid: pid, region: region, content: content, scale: 1) {
             return quota
