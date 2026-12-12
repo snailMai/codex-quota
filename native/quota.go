@@ -56,7 +56,7 @@ const (
 )
 
 type automationObject struct {
-	vtable *[26]uintptr
+	vtable *[44]uintptr
 }
 
 // VARIANT includes room for a two-pointer record on Windows x64.
@@ -79,8 +79,9 @@ func automationError(method string, result uintptr) error {
 }
 
 type quotaReader struct {
-	automation *automationObject
-	condition  *automationObject
+	automation     *automationObject
+	condition      *automationObject
+	modelCondition *automationObject
 }
 
 func (r *quotaReader) open() error {
@@ -121,6 +122,9 @@ func (r *quotaReader) propertyCondition(property uintptr, value automationVarian
 }
 
 func (r *quotaReader) close() {
+	if r.modelCondition != nil {
+		r.modelCondition.release()
+	}
 	if r.condition != nil {
 		r.condition.release()
 	}
@@ -185,7 +189,7 @@ type fetchResult struct {
 	err   error
 }
 
-func runQuotaReader(ctx context.Context, requests <-chan uintptr, results chan<- fetchResult) {
+func runQuotaReader(ctx context.Context, requests <-chan uintptr, results chan<- fetchResult, models <-chan modelRequest) {
 	// The UI Automation client runs in an MTA without any windows of its own.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -197,18 +201,22 @@ func runQuotaReader(ctx context.Context, requests <-chan uintptr, results chan<-
 	var reader quotaReader
 	defer reader.close()
 	logs := newResetLogReader()
+	ensureOpen := func() error {
+		if initErr != nil || reader.condition != nil {
+			return initErr
+		}
+		err := reader.open()
+		if err != nil {
+			reader.close()
+		}
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case host := <-requests:
-			result := fetchResult{host: host, err: initErr}
-			if result.err == nil && reader.condition == nil {
-				result.err = reader.open()
-				if result.err != nil {
-					reader.close()
-				}
-			}
+			result := fetchResult{host: host, err: ensureOpen()}
 			if result.err == nil {
 				result.value, result.err = reader.read(host)
 				if result.value.Five.valid || result.value.Weekly.valid {
@@ -217,6 +225,12 @@ func runQuotaReader(ctx context.Context, requests <-chan uintptr, results chan<-
 				}
 			}
 			results <- result
+		case request := <-models:
+			var bounds rect
+			if ensureOpen() == nil && request.ctx.Err() == nil {
+				bounds = reader.modelButton(request)
+			}
+			request.reply <- bounds
 		}
 	}
 }

@@ -174,18 +174,18 @@ func (p *screenProbe) close() {
 	*p = screenProbe{}
 }
 
-func (p *screenProbe) fingerprint(hwnd uintptr, area rect) (uint32, bool) {
+func (p *screenProbe) capture(hwnd uintptr, area rect) []uint32 {
 	p.failure = ""
 	w, h := area.Right-area.Left, area.Bottom-area.Top
 	if w < 1 || h < 1 || w > 1600 || h > 320 {
 		p.failure = "invalid capture area"
-		return 0, false
+		return nil
 	}
 	origin := point{area.Left, area.Top}
 	ok, _, _ := clientToScreen.Call(hwnd, pointer(&origin))
 	if ok == 0 {
 		p.failure = "client-to-screen conversion failed"
-		return 0, false
+		return nil
 	}
 	inset := min(int32(10), w/4)
 	for _, x := range []int32{inset, w / 2, w - 1 - inset} {
@@ -194,13 +194,13 @@ func (p *screenProbe) fingerprint(hwnd uintptr, area rect) (uint32, bool) {
 		root, _, _ := getAncestor.Call(actual, 2)
 		if root != hwnd {
 			p.failure = fmt.Sprintf("capture covered at %d,%d by window %d", origin.X+x, origin.Y+h/2, root)
-			return 0, false
+			return nil
 		}
 	}
 	screen, _, _ := getDC.Call(0)
 	if screen == 0 {
 		p.failure = "screen DC unavailable"
-		return 0, false
+		return nil
 	}
 	defer releaseDC.Call(0, screen)
 	if p.width != w || p.height != h {
@@ -208,14 +208,14 @@ func (p *screenProbe) fingerprint(hwnd uintptr, area rect) (uint32, bool) {
 		p.dc, _, _ = createDC.Call(screen)
 		if p.dc == 0 {
 			p.failure = "capture DC creation failed"
-			return 0, false
+			return nil
 		}
 		header := bitmapHeader{Size: 40, Width: w, Height: -h, Planes: 1, Bits: 32}
 		p.bitmap, _, _ = createDIB.Call(screen, pointer(&header), 0, pointer(&p.bits), 0, 0)
 		if p.bitmap == 0 || p.bits == nil {
 			p.close()
 			p.failure = "capture bitmap creation failed"
-			return 0, false
+			return nil
 		}
 		p.previous, _, _ = selectObject.Call(p.dc, p.bitmap)
 		p.width, p.height = w, h
@@ -223,9 +223,17 @@ func (p *screenProbe) fingerprint(hwnd uintptr, area rect) (uint32, bool) {
 	ok, _, _ = bitBlt.Call(p.dc, 0, 0, uintptr(w), uintptr(h), screen, uintptr(origin.X), uintptr(origin.Y), 0x00CC0020)
 	if ok == 0 {
 		p.failure = "screen copy failed"
+		return nil
+	}
+	return unsafe.Slice((*uint32)(p.bits), int(w*h))
+}
+
+func (p *screenProbe) fingerprint(hwnd uintptr, area rect) (uint32, bool) {
+	pixels := p.capture(hwnd, area)
+	if pixels == nil {
 		return 0, false
 	}
-	pixels := unsafe.Slice((*uint32)(p.bits), int(w*h))
+	w, h := p.width, p.height
 	hash := uint32(2166136261)
 	for y := int32(0); y < h; y += 3 {
 		for x := int32(0); x < w; x += 3 {

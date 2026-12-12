@@ -16,11 +16,15 @@ type locateResult struct {
 	host     uintptr
 	size     geometry
 	position placement
+	source   string
 	err      error
 }
 
-func locate(ctx context.Context, worker string, host uintptr, size geometry) locateResult {
-	result := locateResult{host: host, size: size}
+func locate(ctx context.Context, worker string, models chan<- modelRequest, host uintptr, size geometry) locateResult {
+	if position := locateModelButton(ctx, models, host, size); position.valid(size) {
+		return locateResult{host: host, size: size, position: position, source: "UIA"}
+	}
+	result := locateResult{host: host, size: size, source: "OCR"}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	output, err := child(ctx, worker, strconv.FormatUint(uint64(host), 10)).Output()
@@ -49,7 +53,7 @@ func queryMode() error {
 	defer cancel()
 	requests := make(chan uintptr, 1)
 	fetches := make(chan fetchResult, 1)
-	go runQuotaReader(ctx, requests, fetches)
+	go runQuotaReader(ctx, requests, fetches, nil)
 	requests <- host
 	select {
 	case result := <-fetches:
@@ -78,7 +82,8 @@ func run(worker string, verbose bool) error {
 	locations := make(chan locateResult, 1)
 	requests := make(chan uintptr, 1)
 	fetches := make(chan fetchResult, 1)
-	go runQuotaReader(ctx, requests, fetches)
+	models := make(chan modelRequest)
+	go runQuotaReader(ctx, requests, fetches, models)
 	var probing screenProbe
 	defer probing.close()
 	defer rendered.close()
@@ -148,7 +153,7 @@ func run(worker string, verbose bool) error {
 					if available {
 						current, currentSignature = found.position, anchor
 						if verbose {
-							fmt.Printf("located host=%d position=%+v\n", host, current)
+							fmt.Printf("located host=%d source=%s position=%+v\n", host, found.source, current)
 						}
 					}
 				} else {
@@ -156,7 +161,7 @@ func run(worker string, verbose bool) error {
 						looked = false
 					}
 					if verbose {
-						fmt.Printf("locate miss host=%d err=%v\n", host, found.err)
+						fmt.Printf("locate miss host=%d source=%s err=%v\n", host, found.source, found.err)
 					}
 				}
 				nextLocation = now.Add(4 * time.Second)
@@ -217,7 +222,7 @@ func run(worker string, verbose bool) error {
 			continue
 		}
 		looked, locating, attemptedSignature = true, true, signature
-		go func(hwnd uintptr, d geometry) { locations <- locate(ctx, worker, hwnd, d) }(host, size)
+		go func(hwnd uintptr, d geometry) { locations <- locate(ctx, worker, models, hwnd, d) }(host, size)
 	}
 }
 

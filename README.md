@@ -70,11 +70,11 @@ bash macos/refresh/install.sh
 
 当前源码在空间足够时也会显示两档重置时间，例如 `5-hour · 23% 01:20 -- Weekly · 89% 12/08 18:37`。时间来自今天和昨天的本机 Codex Desktop 会话日志。时间缺失、过期或近期日志账号来源有冲突时显示 `--`。
 
-1. 下载 [Windows x64 v1.0.1 ZIP](https://github.com/snailMai/codex-quota/releases/download/v1.0.1/codex-quota-v1.0.1-windows-x64.zip)，解压整个文件包。
+1. 下载 [Windows x64 v1.3.0 ZIP](https://github.com/snailMai/codex-quota/releases/download/v1.3.0/codex-quota-v1.3.0-windows-x64.zip)，解压整个文件包。
 2. 打开已登录的 Codex 桌面端，让输入框可见。
 3. 双击 `launch.cmd`。请保留旁边的 `dist` 目录。
 
-需要 Windows 11 x64、系统自带的 .NET Framework、可用的 Windows OCR 语言和英文 `Usage` 按钮。程序读取按钮已有的文字，定位时仅处理底栏像素。额度条不会点击按钮、启动 CLI 或向 ChatGPT 发送请求。
+需要 Windows 11 x64、系统自带的 .NET Framework、可用的 Windows OCR 语言和英文 `Usage` 按钮。程序读取按钮已有的文字。重新定位时优先用 Windows UI Automation 读取模型按钮坐标并检查左侧空间。无法可靠定位时，使用按需启动的 Windows OCR 识别底栏。额度条不会点击按钮、启动 CLI 或向 ChatGPT 发送请求。
 
 ### 从源码构建
 

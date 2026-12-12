@@ -2,7 +2,7 @@
 
 Codex Quota 在 Codex 桌面端输入框旁显示 5 小时和每周剩余额度。
 
-- Windows 入口为 `launch.cmd`，原生代码在 `native/`，构建入口为 `build-native.ps1`。
+- Windows 入口为 `launch.cmd`，原生代码在 `native/`，构建入口为 `build-native.ps1`。模型按钮优先由 UI Automation 定位，无法可靠定位时由原有 Windows OCR 进程兜底。
 - macOS 原生应用在 `macos/`，构建和单元测试入口分别为 `macos/build.sh` 和 `macos/test.sh`。
 - macOS 菜单栏和输入框旁浮条独立配置，默认都开。关闭菜单栏后保留重新打开 App 进入显示设置的入口。两处都关闭时暂停应用内显示读取，用户级 `launchd` 调度独立运行。
 - macOS 本机构建优先使用固定代码签名身份。已授权的本地构建应沿用同一证书和应用标识，详见 `README.md`。
