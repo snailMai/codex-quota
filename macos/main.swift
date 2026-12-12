@@ -1,6 +1,47 @@
 import AppKit
 import ApplicationServices
+import CoreText
 import OSLog
+
+private final class QuotaRingView: NSView {
+    private var quota = Quota()
+    private var centers: (fiveHours: CGFloat, weekly: CGFloat) = (0, 0)
+
+    func update(quota: Quota, fiveHoursX: CGFloat, weeklyX: CGFloat) {
+        guard self.quota != quota || centers != (fiveHoursX, weeklyX) else { return }
+        self.quota = quota
+        centers = (fiveHoursX, weeklyX)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.setLineWidth(1.15)
+        context.setLineCap(.round)
+        drawRing(at: centers.fiveHours, remaining: quota.fiveHours, in: context)
+        drawRing(at: centers.weekly, remaining: quota.weekly, in: context)
+    }
+
+    private func drawRing(at x: CGFloat, remaining: Int?, in context: CGContext) {
+        let radius: CGFloat = 4
+        let y = bounds.midY
+        let ring = CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius)
+        context.setStrokeColor(NSColor.quaternaryLabelColor.cgColor)
+        context.strokeEllipse(in: ring)
+        guard let remaining, remaining > 0 else { return }
+        context.setStrokeColor(NSColor.systemGreen.cgColor)
+        if remaining >= 100 {
+            context.strokeEllipse(in: ring)
+        } else {
+            let start = CGFloat.pi / 2
+            let end = start - 2 * .pi * CGFloat(remaining) / 100
+            context.addArc(center: CGPoint(x: x, y: y), radius: radius, startAngle: start,
+                           endAngle: end, clockwise: true)
+            context.strokePath()
+        }
+    }
+}
 
 final class QuotaApplication: NSObject, NSApplicationDelegate {
     private struct MenuBar {
@@ -20,6 +61,7 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
     private let sessionReader = SessionQuotaReader()
     private var panel: NSPanel?
     private var label: NSTextField?
+    private var rings: QuotaRingView?
     private var menuBar: MenuBar?
     private var displayOptions = DisplayOptions()
     private var displaySettingsOpen = false
@@ -114,6 +156,7 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             panel?.orderOut(nil)
             panel = nil
             label = nil
+            rings = nil
             renderedLine = nil
             currentPlacement = ""
             accessibilityPlacement = AccessibilityPlacement()
@@ -164,7 +207,7 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         applyDisplayOptions()
     }
 
-    private func makePanel(size: CGSize) -> (NSPanel, NSTextField) {
+    private func makePanel(size: CGSize) -> (NSPanel, NSTextField, QuotaRingView) {
         let frame = CGRect(origin: .zero, size: size)
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -187,8 +230,12 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         label.maximumNumberOfLines = 1
         label.lineBreakMode = .byClipping
         background.addSubview(label)
+        let rings = QuotaRingView(frame: frame)
+        rings.autoresizingMask = [.width, .height]
+        rings.setAccessibilityElement(false)
+        background.addSubview(rings, positioned: .above, relativeTo: label)
         panel.contentView = background
-        return (panel, label)
+        return (panel, label, rings)
     }
 
     @objc private func requestPermission() {
@@ -577,8 +624,8 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         guard displayOptions.inlineOverlay else { return }
         let path: String
         if let (frame, source) = footerRoute.anchor, let primaryScreen = NSScreen.screens.first {
-            if panel == nil { (panel, label) = makePanel(size: size) }
-            guard let panel, let label else { return }
+            if panel == nil { (panel, label, rings) = makePanel(size: size) }
+            guard let panel, let label, let rings else { return }
             let point = CGPoint(x: frame.minX, y: primaryScreen.frame.maxY - frame.maxY)
             let target = CGRect(origin: point, size: frame.size)
             if panel.frame != target {
@@ -588,18 +635,20 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
             let rows = quotaRows(value)
             if renderedLine?.first != rows.0 || renderedLine?.second != rows.1 || renderedLine?.size != frame.size {
                 let font = NSFont.systemFont(ofSize: 10, weight: .medium)
-                let content = NSMutableAttributedString()
-                let normal: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
-                let indicator: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.systemGreen]
-                content.append(NSAttributedString(string: "◌ ", attributes: value.fiveHours == nil ? normal : indicator))
-                content.append(NSAttributedString(string: rows.0, attributes: normal))
-                content.append(NSAttributedString(string: "  --  ", attributes: normal))
-                content.append(NSAttributedString(string: "◌ ", attributes: value.weekly == nil ? normal : indicator))
-                content.append(NSAttributedString(string: rows.1, attributes: normal))
+                let reserved = "\u{2002}\u{2002} "
+                let firstPart = reserved + rows.0 + "  --  "
+                let content = NSAttributedString(string: firstPart + reserved + rows.1,
+                                                 attributes: [.font: font, .foregroundColor: NSColor.labelColor])
                 label.attributedStringValue = content
                 let labelHeight = ceil(content.boundingRect(with: frame.size, options: [.usesLineFragmentOrigin]).height) + 2
                 label.frame = CGRect(x: 0, y: max(0, (frame.height - labelHeight) / 2),
                                      width: frame.width, height: min(labelHeight, frame.height))
+                // Two en spaces reserve a ring-sized slot. The first space ends at its center.
+                let line = CTLineCreateWithAttributedString(content)
+                let left = max(0, (frame.width - CTLineGetTypographicBounds(line, nil, nil, nil)) / 2)
+                let fiveHoursX = left + CTLineGetOffsetForStringIndex(line, 1, nil)
+                let weeklyX = left + CTLineGetOffsetForStringIndex(line, firstPart.utf16.count + 1, nil)
+                rings.update(quota: value, fiveHoursX: fiveHoursX, weeklyX: weeklyX)
                 renderedLine = (rows.0, rows.1, frame.size)
             }
             if !panel.isVisible { panel.orderFrontRegardless() }
