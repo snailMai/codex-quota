@@ -28,8 +28,14 @@ $references += foreach ($namespace in 'Foundation','Globalization','Graphics','M
 $manifestPath = Join-Path $PSScriptRoot 'native/app.manifest'
 & $csc /nologo /optimize+ /platform:x64 "/out:$locator" "/win32manifest:$manifestPath" @references (Join-Path $PSScriptRoot 'native/QuotaLocate.cs') (Join-Path $PSScriptRoot 'QuotaStrip.cs')
 if ($LASTEXITCODE) { throw "OCR locator build exited with $LASTEXITCODE." }
+$analysis = Join-Path $dist 'quota-analysis.exe'
+& $csc /nologo /codepage:65001 /target:winexe /optimize+ /platform:x64 "/out:$analysis" "/win32manifest:$manifestPath" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:System.Windows.Forms.DataVisualization.dll (Join-Path $PSScriptRoot 'native/UsageWindow.cs')
+if ($LASTEXITCODE) { throw "Usage window build exited with $LASTEXITCODE." }
+Copy-Item (Join-Path $PSScriptRoot 'native/usage/LICENSE-compress.txt') $dist
 Push-Location (Join-Path $PSScriptRoot 'native')
 try {
+    & $compiler build -trimpath -ldflags '-s -w' -o (Join-Path $dist 'quota-usage.exe') ./usage
+    if ($LASTEXITCODE) { throw "Usage engine build exited with $LASTEXITCODE." }
     & $compiler build -trimpath -ldflags '-s -w -H windowsgui' -o $output .
     if ($LASTEXITCODE) { throw "Go build exited with $LASTEXITCODE." }
 } finally {

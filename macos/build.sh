@@ -28,6 +28,13 @@ trap 'rm -rf "$stage"' EXIT
 
 app="$stage/Codex Quota.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
+(cd native && CGO_ENABLED=1 GOARCH=arm64 MACOSX_DEPLOYMENT_TARGET=14.0 go build -trimpath -ldflags '-s -w' -o "$app/Contents/Helpers/QuotaUsage" ./usage)
+mkdir -p "$app/Contents/Resources"
+cp native/usage/LICENSE-compress.txt "$app/Contents/Resources/"
+codesign --force --sign "$signing_identity" --timestamp=none "$app/Contents/Helpers/QuotaUsage"
+swiftc -O -target arm64-apple-macos14.0 macos/UsageWindow.swift macos/usage/main.swift \
+    -o "$app/Contents/Helpers/QuotaAnalysis"
+codesign --force --sign "$signing_identity" --timestamp=none "$app/Contents/Helpers/QuotaAnalysis"
 sed "s/@VERSION@/$version/g" macos/Info.plist > "$app/Contents/Info.plist"
 swiftc -O -enable-bare-slash-regex -target arm64-apple-macos14.0 \
     macos/Quota.swift macos/SessionQuota.swift macos/QuotaRefreshCache.swift macos/DesktopReader.swift macos/PopupCapture.swift \

@@ -118,6 +118,25 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var usageProcess: Process?
+
+    @objc private func showUsage() {
+        if let task = usageProcess, task.isRunning {
+            NSRunningApplication(processIdentifier: task.processIdentifier)?.activate()
+            return
+        }
+        let task = Process()
+        task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/QuotaAnalysis")
+        do {
+            try task.run()
+            usageProcess = task
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "无法打开用量分析，请检查应用包是否完整。"
+            alert.runModal()
+        }
+    }
+
     private func makeMenuBar() -> MenuBar {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -132,7 +151,8 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(status)
         menu.addItem(lastRead)
-        for action in [settings, accessibility, screenCapture, calibration] {
+        let usage = NSMenuItem(title: "用量分析…", action: #selector(showUsage), keyEquivalent: "u")
+        for action in [usage, settings, accessibility, screenCapture, calibration] {
             action.target = self
             menu.addItem(action)
         }
@@ -198,7 +218,10 @@ final class QuotaApplication: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "应用")
         alert.addButton(withTitle: "取消")
         NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: "用量分析…")
+        let response = alert.runModal()
+        if response == .alertThirdButtonReturn { showUsage(); return }
+        guard response == .alertFirstButtonReturn else { return }
         displayOptions.menuBar = menuBar.state == .on
         displayOptions.inlineOverlay = inline.state == .on
         displayOptions.save()

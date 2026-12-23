@@ -77,6 +77,8 @@ func run(worker string, verbose bool) error {
 	if err != nil {
 		return err
 	}
+	removeTray := installTray(instance, filepath.Dir(worker))
+	defer removeTray()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	locations := make(chan locateResult, 1)
