@@ -174,6 +174,21 @@ func publish(db *database, dir string, s Shard, key string) error {
 	return db.save(dbkey, s)
 }
 
+func projectKey(r Local, device string) string {
+	switch r.Rule {
+	case "手动目录", "手动回合", "手动会话":
+		return "alias:" + r.Project
+	case "未分类":
+		return device
+	case "多项目待确认":
+		return "multi"
+	}
+	if r.Repo != "" {
+		return "repo:" + r.Repo
+	}
+	return device + r.Root
+}
+
 func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 	result := SyncResult{Status: "同步已关闭", Devices: map[string]string{}}
 	local := "Mac mini"
@@ -191,38 +206,36 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 	aliases := map[string]string{}
 	roots := map[string]string{}
 	ambiguous := map[string]bool{}
-	for _, r := range checked.Rows {
-		if r.Project == "未分类" {
-			continue
+	labels := map[string]string{}
+	localRows := make([]Local, 0, len(checked.Rows))
+	for _, raw := range checked.Rows {
+		r, rule := assign(raw, q.Aliases)
+		r.Rule = rule
+		localRows = append(localRows, r)
+		id := projectKey(r, d.Device)
+		if label, ok := labels[id]; !ok || r.Project < label {
+			labels[id] = r.Project
 		}
-		if prev, ok := roots[r.Project]; ok && prev != r.Root {
+		if prev, ok := roots[r.Project]; ok && prev != id {
 			ambiguous[r.Project] = true
 		}
-		roots[r.Project] = r.Root
+		roots[r.Project] = id
 	}
 	days := map[string][]Event{}
 	unique := map[string]DeviceEvent{}
-	for _, r := range checked.Rows {
+	for _, r := range localRows {
 		e := r.Event
-		if ambiguous[e.Project] && len(r.Root) >= 8 {
-			e.Project += " · " + r.Root[:8]
-		}
-		if alias := q.Aliases[r.Root]; alias != "" {
-			e.Project = alias
+		projectID := projectKey(r, d.Device)
+		e.Project = labels[projectID]
+		if ambiguous[e.Project] {
+			e.Project += " · " + digest(projectID)[:8]
 		}
 		label := e.Project
 		if key != "" {
 			e.ID = sign(key, "response:"+e.ID)
 			e.Thread = sign(key, "thread:"+e.Thread)
 			e.Turn = sign(key, "turn:"+e.Turn)
-			projectKey := d.Device + r.Root
-			if e.Project == "未分类" {
-				projectKey = d.Device
-			}
-			if alias := q.Aliases[r.Root]; alias != "" {
-				projectKey = "alias:" + alias
-			}
-			e.Project = sign(key, "project:"+projectKey)
+			e.Project = sign(key, "project:"+projectID)
 			aliases[e.Project] = label
 			day := dateAt(e.At)
 			days[day] = append(days[day], e)
@@ -350,6 +363,9 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 				result.Devices[name] = max(when, result.Devices[name])
 				for _, e := range s.Events {
 					label := aliases[e.Project]
+					if e.Project == sign(key, "project:multi") {
+						label = "多项目待确认"
+					}
 					if e.Project == sign(key, "project:"+s.Device) {
 						label = "未分类"
 					}

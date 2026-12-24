@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -58,12 +57,16 @@ type Event struct {
 
 type Local struct {
 	Event
-	Account, Root, Folder string
-	End                   int64
-	Legacy                bool
+	Account, Root, Folder, Repo, Rule string
+	Hint                              ProjectHint
+	End                               int64
+	Legacy                            bool
 }
-type Context struct{ Model, Effort, Root, Project, Folder string }
+type Context struct{ Model, Effort, Root, Project, Folder, Repo string }
 type State struct {
+	cwd                                       string
+	ContextOffset                             int64
+	Hints                                     map[string]ProjectHint
 	Observations                              []Observation
 	Size, Modified, Offset                    int64
 	Head, Tail, Account, Thread, Source, Turn string
@@ -74,20 +77,17 @@ type State struct {
 	Skipped, Invalid                          int
 }
 
-func project(cwd string) (string, string) {
-	if !filepath.IsAbs(cwd) || strings.HasPrefix(cwd, `\\`) || strings.HasPrefix(cwd, "//") {
-		return "", "未分类"
-	}
-	path := filepath.Clean(cwd)
-	if runtime.GOOS == "windows" {
-		path = strings.ToLower(path)
+func project(cwd string) (string, string, string) {
+	path := localPath(cwd)
+	if path == "" {
+		return "", "未分类", ""
 	}
 	for dir := path; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
 		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-			return digest(dir), filepath.Base(dir)
+			return digest(dir), filepath.Base(dir), repositoryID(dir)
 		}
 	}
-	return digest(path), "未分类"
+	return digest(path), "未分类", ""
 }
 func safeLabel(v string) string {
 	if !labelPattern.MatchString(v) || strings.HasPrefix(strings.ToLower(v), "sk-") {
@@ -98,7 +98,7 @@ func safeLabel(v string) string {
 
 func (s *State) consume(line []byte) {
 	// 先剔除非统计事件，不保存聊天内容或工具参数。
-	if !bytes.Contains(line, []byte(`"token_usage_record"`)) && !bytes.Contains(line, []byte(`"token_count"`)) &&
+	if !bytes.Contains(line, []byte(`"custom_tool_call"`)) && !bytes.Contains(line, []byte(`"function_call"`)) && !bytes.Contains(line, []byte(`"token_usage_record"`)) && !bytes.Contains(line, []byte(`"token_count"`)) &&
 		!bytes.Contains(line, []byte(`"turn_context"`)) && !bytes.Contains(line, []byte(`"session_meta"`)) {
 		if !json.Valid(line) {
 			s.Invalid++
@@ -122,6 +122,8 @@ func (s *State) consume(line []byte) {
 		return
 	}
 	switch e.Type {
+	case "response_item":
+		s.tool(e.Payload)
 	case "session_meta":
 		var m struct {
 			ID, Cwd string
@@ -174,8 +176,10 @@ func (s *State) consume(line []byte) {
 			return
 		}
 		s.Turn = digest(c.Turn)
-		root, name := project(c.Cwd)
-		s.Context = Context{Model: safeLabel(c.Model), Effort: safeLabel(c.Effort), Root: root, Project: name}
+		s.cwd = localPath(c.Cwd)
+		s.ContextOffset = s.Offset
+		root, name, repo := project(c.Cwd)
+		s.Context = Context{Model: safeLabel(c.Model), Effort: safeLabel(c.Effort), Root: root, Project: name, Repo: repo}
 		if root != "" && name == "未分类" {
 			s.Context.Folder = filepath.Base(c.Cwd)
 		}
@@ -251,6 +255,7 @@ func (s *State) consume(line []byte) {
 		if row.Turn == s.Turn {
 			row.Model = s.Context.Model
 			row.Effort = s.Context.Effort
+			row.Repo = s.Context.Repo
 			row.Root = s.Context.Root
 			row.Folder = s.Context.Folder
 			row.Project = s.Context.Project
@@ -290,6 +295,19 @@ func scan(path string, old State) (State, bool, error) {
 	var s State
 	if intact && !compressed && size > old.Size {
 		s = old
+		// Recover relative path context after restart without persisting an absolute path.
+		if s.Turn != "" && s.ContextOffset < s.Offset {
+			line, _ := bufio.NewReader(io.NewSectionReader(f, s.ContextOffset, min(s.Offset-s.ContextOffset, 1<<20))).ReadBytes('\n')
+			var ctx struct {
+				Payload struct {
+					Cwd  string
+					Turn string `json:"turn_id"`
+				}
+			}
+			if json.Unmarshal(line, &ctx) == nil && digest(ctx.Payload.Turn) == s.Turn {
+				s.cwd = localPath(ctx.Payload.Cwd)
+			}
+		}
 	}
 	var input io.Reader = io.NewSectionReader(f, s.Offset, size-s.Offset)
 	if compressed {

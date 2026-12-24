@@ -24,6 +24,7 @@ private struct UsageSeriesPoint: Decodable, Identifiable {
 
 private struct UsageReport: Decodable {
     let Series: [UsageSeriesPoint]?
+    let ProjectStats: [String: Int64]?
     let UnknownShare: Double
     let History: [QuotaObservation]?
     let Error, Account, Status, Updated, Coverage, Note: String
@@ -110,6 +111,7 @@ private struct UsageDashboard: View {
     @State private var revision = 0
     @State private var worker = UsageWorker()
     @State private var root = ""
+    @State private var mappingError = ""
     @State private var alias = ""
     @State private var hovered: String?
     private let groups = ["项目", "模型", "推理强度", "模型 × 强度", "会话", "任务来源", "设备"]
@@ -345,6 +347,13 @@ private struct UsageDashboard: View {
                 ForEach((r.Peers ?? [:]).keys.sorted(), id: \.self) { key in Text("\(key)　\(r.Peers?[key] ?? "")") }
             }
             TextField("本机名称", text: $query.Name)
+            Text("项目归属 · 本机所选日期，按 Token 统计").font(.headline)
+            if let stats = report?.ProjectStats {
+                Text(stats.keys.sorted().map { "\($0) \((stats[$0] ?? 0).formatted())" }.joined(separator: "　"))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("相同别名可合并项目。清空别名可撤销。进入会话后可单独指定会话或回合。").font(.caption)
+            if !mappingError.isEmpty { Text(mappingError).foregroundStyle(.red) }
             Picker("项目映射", selection: $root) {
                 Text("选择本机项目").tag("")
                 ForEach((report?.Roots ?? [:]).keys.sorted(), id: \.self) { key in Text(report?.Roots?[key] ?? "").tag(key) }
@@ -352,12 +361,21 @@ private struct UsageDashboard: View {
             HStack {
                 TextField("两端使用相同别名", text: $alias)
                 Button("应用映射") {
-                    query.Aliases[root] = alias.isEmpty ? nil : alias
-                    UserDefaults.standard.set(query.Aliases, forKey: "usageAliases")
-                }.disabled(root.isEmpty)
+                    do {
+                        let name = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+                        var rules = query.Aliases
+                        rules[root] = name.isEmpty ? nil : name
+                        let folder = URL.applicationSupportDirectory.appending(path: "Codex Quota/Usage")
+                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                        try JSONEncoder().encode(rules).write(to: folder.appending(path: "aliases.json"), options: .atomic)
+                        UserDefaults.standard.set(rules, forKey: "usageAliases")
+                        query.Aliases = rules
+                        mappingError = ""
+                    } catch { mappingError = "项目映射保存失败，原设置已保留。" }
+                }.disabled(root.isEmpty || report?.Roots?[root] == nil)
             }
             Divider()
-            Text("同步只在此窗口开启期间生效。请在两端选择同一坚果云工具目录，并妥善保管配对码。")
+            Text("此处仅控制窗口同步，独立定时任务不受影响。请在两端选择同一坚果云工具目录，并妥善保管配对码。")
             Button(query.Directory.isEmpty ? "选择同步目录…" : query.Directory) {
                 let panel = NSOpenPanel()
                 panel.canChooseDirectories = true; panel.canChooseFiles = false

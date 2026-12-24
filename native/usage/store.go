@@ -72,7 +72,7 @@ func readLogs(db *database, root string) (Dataset, error) {
 			}
 			d.Files++
 			var state State
-			key := "usage-v1:" + path
+			key := "usage-projects-v2:" + path
 			if err := db.load(key, &state); err != nil {
 				return err
 			}
@@ -99,7 +99,10 @@ func readLogs(db *database, root string) (Dataset, error) {
 					accounts[r.Account] = true
 				}
 			}
-			d.Rows = append(d.Rows, next.Rows...)
+			for _, r := range next.Rows {
+				r.Hint = next.Hints[r.Thread+r.Turn]
+				d.Rows = append(d.Rows, r)
+			}
 			d.Observations = append(d.Observations, next.Observations...)
 			for _, o := range next.Observations {
 				accounts[o.Account] = true
@@ -181,15 +184,21 @@ func reconcile(rows []Local, account string) Checked {
 	return out
 }
 
-func localDB() (*database, error) {
+func usageDir() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if local := os.Getenv("LOCALAPPDATA"); local != "" && filepath.Separator == '\\' {
 		dir = local
 	}
-	dir = filepath.Join(dir, "Codex Quota", "Usage")
+	return filepath.Join(dir, "Codex Quota", "Usage"), nil
+}
+func localDB() (*database, error) {
+	dir, err := usageDir()
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, errors.New("无法创建本机缓存目录")
 	}

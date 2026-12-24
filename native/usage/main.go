@@ -32,6 +32,7 @@ type SeriesPoint struct {
 }
 type Report struct {
 	Series                                                          []SeriesPoint
+	ProjectStats                                                    map[string]int64
 	UnknownShare                                                    float64
 	History                                                         []HistoryPoint
 	Error, Account, Status, Updated, Coverage, Note                 string
@@ -97,6 +98,9 @@ func (a *aggregate) finish(total int64) Metric {
 	m.Sessions = len(a.sessions)
 	m.Turns = len(a.turns)
 	m.Projects = len(a.projects)
+	if a.projects["多项目待确认"] {
+		m.Projects--
+	}
 	if a.projects["未分类"] {
 		m.Projects--
 	}
@@ -300,13 +304,33 @@ func buildReport(db *database, d Dataset, q Query) Report {
 	out.Conflicts = checked.Conflicts
 	out.Gaps = checked.Gaps
 	out.Legacy = checked.Legacy
+	out.ProjectStats = map[string]int64{}
 	for _, r := range checked.Rows {
+		day := dateAt(r.At)
+		if day < q.Start || day > q.End {
+			continue
+		}
+		assigned, rule := assign(r, q.Aliases)
+		out.ProjectStats[rule] += r.Usage.Total
 		if r.Root != "" {
-			name := r.Project
-			if name == "未分类" && r.Folder != "" {
-				name += "（" + r.Folder + "）"
+			label := r.Project
+			if label == "未分类" {
+				label = "工作目录 " + r.Folder
 			}
-			out.Roots[r.Root] = name + " · " + r.Root[:8]
+			out.Roots[r.Root] = label + " · " + r.Root[:8]
+		}
+		if r.Hint.Root != "" {
+			out.Roots[r.Hint.Root] = "工具推断 " + r.Hint.Name + " · " + r.Hint.Root[:8]
+		}
+		if q.Thread != "" {
+			thread := r.Thread
+			if q.Sync && q.Account != "" && idPattern.MatchString(q.Secret) {
+				thread = sign(sign(q.Secret, "account:"+q.Account), "thread:"+thread)
+			}
+			if len(thread) >= 16 && thread[:16] == q.Thread {
+				out.Roots[sessionRule(r)] = "整个会话 · " + q.Thread
+				out.Roots[turnRule(r)] = "回合 " + clock(r.At) + " · " + rule + " · " + assigned.Project + " · " + r.Turn[:8]
+			}
 		}
 	}
 	synced := cache.Data
@@ -331,6 +355,12 @@ func run() error {
 	if root == "" {
 		root = filepath.Join(home, ".codex")
 	}
+	if len(os.Args) > 1 && os.Args[1] == "--audit-projects" {
+		if len(os.Args) != 4 {
+			return errors.New("expected start and end dates")
+		}
+		return auditProjects(root, os.Args[2], os.Args[3])
+	}
 	db, err := localDB()
 	if err != nil {
 		return err
@@ -344,6 +374,12 @@ func run() error {
 		var q Query
 		if json.Unmarshal(in.Bytes(), &q) != nil {
 			return errors.New("分析请求无效")
+		}
+		if q.Aliases == nil {
+			q.Aliases, err = aliasFile()
+			if err != nil {
+				return err
+			}
 		}
 		if q.Refresh || data.Device == "" {
 			data, err = readLogs(db, root)
@@ -360,6 +396,10 @@ func run() error {
 }
 func main() {
 	if err := run(); err != nil {
+		if len(os.Args) > 1 && os.Args[1] == "--audit-projects" {
+			os.Stderr.WriteString("Audit failed. Check date range, account count, file access, mappings and log completeness.\n")
+			os.Exit(1)
+		}
 		json.NewEncoder(os.Stdout).Encode(Report{Error: "用量读取失败，请检查本地缓存权限或稍后重试"})
 		os.Exit(1)
 	}

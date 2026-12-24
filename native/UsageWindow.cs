@@ -28,8 +28,9 @@ internal sealed class UsageWindow : Form
     readonly System.Windows.Forms.Timer debounce = new System.Windows.Forms.Timer { Interval = 220 };
     readonly TextBox secret = new TextBox { Width = 160, UseSystemPasswordChar = true };
     readonly TextBox deviceName = new TextBox { Width = 110 };
+    readonly Label projectStats = new Label { AutoSize = true };
     readonly TextBox alias = new TextBox { Width = 120 };
-    readonly ComboBox roots = new ComboBox { Width = 190, DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly ComboBox roots = new ComboBox { Width = 300, DropDownWidth = 500, DropDownStyle = ComboBoxStyle.DropDownList };
     readonly CheckBox sync = new CheckBox { Text = "启用本次同步", AutoSize = true };
     readonly Dictionary<string, string> aliases = new Dictionary<string, string>();
     readonly string config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -123,6 +124,8 @@ internal sealed class UsageWindow : Form
         }
         options.Controls.Add(new Label { Text = "本机名称", AutoSize = true });
         options.Controls.Add(deviceName);
+        options.Controls.Add(projectStats);
+        options.Controls.Add(new Label { Text = "项目映射（同名合并，留空撤销，进入会话可逐回合设置）", AutoSize = true });
         options.Controls.Add(roots);
         options.Controls.Add(alias);
         roots.SelectedIndexChanged += delegate {
@@ -131,10 +134,18 @@ internal sealed class UsageWindow : Form
         };
         AddButton(options, "应用别名", delegate {
             if (!rootIds.ContainsKey(roots.Text)) return;
-            aliases[rootIds[roots.Text]] = alias.Text;
+            var next = new Dictionary<string, string>(aliases);
+            string key = rootIds[roots.Text];
+            if (String.IsNullOrWhiteSpace(alias.Text)) next.Remove(key);
+            else next[key] = alias.Text.Trim();
             try {
                 Directory.CreateDirectory(Path.GetDirectoryName(config));
-                File.WriteAllText(config, json.Serialize(aliases));
+                string temp = config + ".tmp";
+                File.WriteAllText(temp, json.Serialize(next));
+                if (File.Exists(config)) File.Replace(temp, config, null);
+                else File.Move(temp, config);
+                aliases.Clear();
+                foreach (var item in next) aliases.Add(item.Key, item.Value);
             } catch (IOException) { MessageBox.Show("无法保存别名。"); }
             catch (UnauthorizedAccessException) { MessageBox.Show("没有保存别名的权限。"); }
             Schedule();
@@ -334,6 +345,10 @@ internal sealed class UsageWindow : Form
             foreach (object item in (System.Collections.IEnumerable)r[key + "s"] ?? new object[0]) box.Items.Add(item);
             box.SelectedIndex = Math.Max(0, box.Items.IndexOf(value));
         }
+        object stats;
+        projectStats.Text = r.TryGetValue("ProjectStats", out stats) && stats is Map
+            ? "所选日期本机 Token  " + String.Join("  ", ((Map)stats).Select(x => x.Key + " " + Number(x.Value)))
+            : "";
         string oldRoot = roots.Text;
         roots.Items.Clear();
         rootIds.Clear();
