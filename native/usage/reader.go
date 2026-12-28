@@ -50,6 +50,7 @@ func (v *Tokens) UnmarshalJSON(data []byte) error {
 }
 
 type Event struct {
+	Tier                                             string `json:",omitempty"`
 	ID, Thread, Turn, Model, Effort, Project, Source string
 	At                                               int64
 	Usage                                            Tokens

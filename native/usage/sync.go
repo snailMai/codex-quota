@@ -26,12 +26,20 @@ type Shard struct {
 }
 type DeviceEvent struct {
 	Event
-	Device string
+	Device, OS, Member string
+	Also               []string
 }
 type SyncResult struct {
-	Rows    []DeviceEvent
-	Status  string
-	Devices map[string]string
+	// Keep Rows compatible with earlier readers and offline baselines.
+	RecoveredRows []DeviceEvent
+	HistoryUntil  string
+	Issues        []string
+	HistoryStatus string
+	Catalog       catalog
+	Updated       string
+	Rows          []DeviceEvent
+	Status        string
+	Devices       map[string]string
 }
 
 func sign(key, value string) string {
@@ -50,11 +58,17 @@ var idPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 var devicePattern = regexp.MustCompile("^[A-Z2-7]{26}$")
 
 func (s Shard) valid(key, space, device, day string) bool {
+	return s.validate(key, space, device, day, false)
+}
+func (s Shard) validate(key, space, device, day string, recovery bool) bool {
 	if !devicePattern.MatchString(device) || s.Schema != 1 || s.Space != space || s.Device != device || s.Day != day || s.Revision < 1 || s.Updated <= 0 || len(s.Events) > 100000 ||
 		(s.OS != "Windows" && s.OS != "macOS") || !hmac.Equal([]byte(s.signature(key)), []byte(s.Signature)) {
 		return false
 	}
 	for _, e := range s.Events {
+		if (!recovery && e.Tier != "") || (recovery && !allowedTier(e.Tier, s.OS)) {
+			return false
+		}
 		if e.At <= 0 || !idPattern.MatchString(e.ID) || !idPattern.MatchString(e.Thread) || !idPattern.MatchString(e.Turn) || !idPattern.MatchString(e.Project) ||
 			!e.Usage.valid() || dateAt(e.At) != day || safeLabel(e.Model) != e.Model || safeLabel(e.Effort) != e.Effort {
 			return false
@@ -190,7 +204,7 @@ func projectKey(r Local, device string) string {
 }
 
 func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
-	result := SyncResult{Status: "同步已关闭", Devices: map[string]string{}}
+	result := SyncResult{HistoryUntil: q.until, Issues: append([]string(nil), d.problems...), Status: "同步已关闭", Devices: map[string]string{}}
 	local := "Mac mini"
 	if runtime.GOOS == "windows" {
 		local = "Windows"
@@ -202,6 +216,16 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 	key := ""
 	if q.Sync && q.Account != "" && idPattern.MatchString(q.Secret) {
 		key = sign(q.Secret, "account:"+q.Account)
+	}
+	if key != "" {
+		result.Catalog = catalog{sign(key, "space"), d.Device, ProjectDoc{map[string]ProjectEntry{}, map[string]Decision{}}}
+	}
+	var viewStamp string
+	var historyStamp string
+	peers := map[string]string{}
+	platform := "macOS"
+	if runtime.GOOS == "windows" {
+		platform = "Windows"
 	}
 	aliases := map[string]string{}
 	roots := map[string]string{}
@@ -231,17 +255,29 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 			e.Project += " · " + digest(projectID)[:8]
 		}
 		label := e.Project
+		member := ""
 		if key != "" {
 			e.ID = sign(key, "response:"+e.ID)
 			e.Thread = sign(key, "thread:"+e.Thread)
 			e.Turn = sign(key, "turn:"+e.Turn)
 			e.Project = sign(key, "project:"+projectID)
 			aliases[e.Project] = label
+			if r.Rule != "未分类" && r.Rule != "多项目待确认" {
+				member = d.Device + ":" + e.Project
+				method := r.Rule
+				if strings.HasPrefix(projectID, "repo:") {
+					method = "Git 仓库"
+				}
+				if strings.HasPrefix(projectID, "alias:") {
+					method = "统一别名"
+				}
+				result.Catalog.Entries[member] = ProjectEntry{labels[projectID], platform, method, false}
+			}
 			day := dateAt(e.At)
 			days[day] = append(days[day], e)
 		}
 		e.Project = label
-		unique[e.ID] = DeviceEvent{e, local}
+		unique[e.ID] = DeviceEvent{Event: e, Device: local, OS: platform, Member: member}
 	}
 	if q.Sync {
 		result.Status = "同步未完成，请选择已确认账号、目录和 64 位配对码"
@@ -252,12 +288,9 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 		dir, err := secureDir(q.Directory, "v1", space, "devices")
 		if err == nil {
 			failures := 0
-			platform := "macOS"
-			if runtime.GOOS == "windows" {
-				platform = "Windows"
-			}
+
+			manifest := map[string]string{}
 			if d.Bad == 0 && d.Partial == 0 && checked.Conflicts == 0 && checked.Gaps == 0 {
-				manifest := map[string]string{}
 				for day, events := range days {
 					s := Shard{Schema: 1, Space: space, Device: d.Device, OS: platform, Day: day, Events: events}
 					if publish(db, dir, s, key) != nil {
@@ -357,16 +390,24 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 					failures++
 					continue
 				}
+				peers[s.Device] = s.OS
 				name := s.OS + " · " + s.Device[:6]
 
 				when := time.UnixMilli(s.Updated).In(shanghai).Format("2006-01-02 15:04")
 				result.Devices[name] = max(when, result.Devices[name])
+				multi, unclassified := sign(key, "project:multi"), sign(key, "project:"+s.Device)
 				for _, e := range s.Events {
+					member := s.Device + ":" + e.Project
 					label := aliases[e.Project]
-					if e.Project == sign(key, "project:multi") {
+					if e.Project == multi || e.Project == unclassified {
+						member = ""
+					} else {
+						result.Catalog.Entries[member] = ProjectEntry{OS: s.OS, Method: "对端标识"}
+					}
+					if e.Project == multi {
 						label = "多项目待确认"
 					}
-					if e.Project == sign(key, "project:"+s.Device) {
+					if e.Project == unclassified {
 						label = "未分类"
 					}
 					if label == "" {
@@ -392,18 +433,39 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 						}
 						if old.Device != name {
 							old.Device = "设备待确认"
+							old.OS = ""
+							if old.Member != member {
+								old.Also = append(old.Also, member)
+								if old.Member == "" && member != "" {
+									old.Member = member
+									old.Also[len(old.Also)-1] = ""
+								}
+							}
 							unique[e.ID] = old
 						}
 						continue
 					}
-					unique[e.ID] = DeviceEvent{e, name}
+					unique[e.ID] = DeviceEvent{Event: e, Device: name, OS: s.OS, Member: member}
 				}
 			}
 			for id := range conflicts {
+				result.Issues = append(result.Issues, issue("跨端冲突", id))
 				delete(unique, id)
 				failures++
 			}
 			result.Status = fmt.Sprintf("本地同步目录已读取 · %d 台对端", len(result.Devices))
+			if q.until != "" && failures == 0 {
+				historyStamp = result.recover(db, d, q, key, platform, local, unique, peers)
+			} else if q.until != "" {
+				result.HistoryStatus = "同步异常，暂停恢复"
+			}
+			if !result.Catalog.exchange(db, q.Directory, key, failures == 0) {
+				result.Status += " · 项目映射异常，沿用缓存或代号"
+			}
+			if failures == 0 {
+				meta, _ := json.Marshal([]any{manifest, seen, result.Catalog, result.Status, local, q.until, historyStamp, result.HistoryStatus, result.Issues})
+				viewStamp = digest(string(meta))
+			}
 			if failures > 0 {
 				result.Status = fmt.Sprintf("同步未完成 · %d 项异常", failures)
 			}
@@ -411,9 +473,27 @@ func syncUsage(db *database, d Dataset, checked Checked, q Query) SyncResult {
 	} else if key != "" {
 		result.Status = "同步目录不可用 · 仅本机"
 	}
+	if q.until != "" && result.HistoryStatus == "" && key == "" {
+		result.recover(db, d, q, "", platform, local, unique, nil)
+	}
 	for _, r := range unique {
+		if r.Tier != "" {
+			result.RecoveredRows = append(result.RecoveredRows, r)
+			continue
+		}
 		result.Rows = append(result.Rows, r)
 	}
-	sort.Slice(result.Rows, func(i, j int) bool { return result.Rows[i].At < result.Rows[j].At })
+	sort.Slice(result.Rows, func(i, j int) bool {
+		if result.Rows[i].At == result.Rows[j].At {
+			return result.Rows[i].ID < result.Rows[j].ID
+		}
+		return result.Rows[i].At < result.Rows[j].At
+	})
+	if viewStamp != "" {
+		result.Updated = d.Updated
+		if saveView(db, q.Account, viewStamp, result) != nil {
+			result.Status += " · 排行缓存写入失败"
+		}
+	}
 	return result
 }

@@ -30,6 +30,9 @@ func (db *database) save(key string, item any) error {
 }
 
 type Dataset struct {
+	root                                           string
+	evidence                                       map[string]*threadProof
+	problems                                       []string
 	Observations                                   []Observation
 	Updated                                        string
 	View                                           *viewCache
@@ -40,7 +43,7 @@ type Dataset struct {
 }
 
 func readLogs(db *database, root string) (Dataset, error) {
-	var d Dataset
+	d := Dataset{root: root, evidence: map[string]*threadProof{}}
 	if _, err := db.query("CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY, body BLOB NOT NULL)", nil); err != nil {
 		return d, err
 	}
@@ -62,6 +65,7 @@ func readLogs(db *database, root string) (Dataset, error) {
 		dir := filepath.Join(root, folder)
 		err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, problem error) error {
 			if problem != nil {
+				d.problems = append(d.problems, issue("目录不可读", digest(path)))
 				if !os.IsNotExist(problem) || folder == "sessions" {
 					d.Bad++
 				}
@@ -85,6 +89,10 @@ func readLogs(db *database, root string) (Dataset, error) {
 				}
 				d.Changed++
 			}
+			if err != nil || next.Invalid > 0 || strings.HasSuffix(path, ".jsonl") && next.Offset < next.Size {
+				d.problems = append(d.problems, issue("文件异常", digest(path)))
+			}
+			d.collect(next, path, err != nil)
 			if next.Invalid > 0 {
 				d.Bad++
 			}
@@ -123,6 +131,7 @@ func readLogs(db *database, root string) (Dataset, error) {
 }
 
 type Checked struct {
+	Issues          []string
 	Rows            []Local
 	Legacy          int64
 	Gaps, Conflicts int
@@ -149,6 +158,9 @@ func reconcile(rows []Local, account string) Checked {
 		unique[r.ID] = r
 	}
 	out.Conflicts = len(conflicts)
+	for id := range conflicts {
+		out.Issues = append(out.Issues, issue("响应冲突", id))
+	}
 	groups := map[string][]Local{}
 	for id, r := range unique {
 		if conflicts[id] {
@@ -176,6 +188,7 @@ func reconcile(rows []Local, account string) Checked {
 		}
 		if !valid {
 			out.Gaps++
+			out.Issues = append(out.Issues, issue("回合断点", g[0].Thread+g[0].Turn))
 			continue
 		}
 		out.Rows = append(out.Rows, g...)

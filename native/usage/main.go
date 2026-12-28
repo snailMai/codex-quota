@@ -5,14 +5,22 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
 type Query struct {
+	Comprehensive                                                                                  bool
+	SetHistory                                                                                     *string
+	until                                                                                          string
+	UseSynced                                                                                      bool
+	Edit                                                                                           *ProjectEdit
 	Account, Start, End, Device, Project, Model, Effort, Source, Thread, Group, Grain, Sort, Split string
 	Ascending, Refresh, Sync                                                                       bool
 	Limit                                                                                          int
@@ -20,6 +28,7 @@ type Query struct {
 	Aliases                                                                                        map[string]string
 }
 type Metric struct {
+	Mac, Windows, Unassigned                                                              int64
 	Name                                                                                  string
 	Total, Input, Output, Cached, Reason, Write, NonCached, Average, PerSession, HitsBase int64
 	Sessions, Turns, Responses, Projects                                                  int
@@ -31,6 +40,12 @@ type SeriesPoint struct {
 	Value          int64
 }
 type Report struct {
+	HistoryUntil, HistoryStatus, ResponseDigest                     string
+	Anomalies                                                       []string
+	Recovered, Estimated, Pending                                   int64
+	Catalog                                                         []ProjectItem
+	ProjectBuckets                                                  []Metric
+	Assigned                                                        int64
 	Series                                                          []SeriesPoint
 	ProjectStats                                                    map[string]int64
 	UnknownShare                                                    float64
@@ -56,6 +71,14 @@ func add(groups map[string]*aggregate, name string, r DeviceEvent) {
 	}
 	v := r.Usage
 	a.Total += v.Total
+	switch r.OS {
+	case "macOS":
+		a.Mac += v.Total
+	case "Windows":
+		a.Windows += v.Total
+	default:
+		a.Unassigned += v.Total
+	}
 	a.Input += v.Input
 	a.Output += v.Output
 	a.Responses++
@@ -98,9 +121,6 @@ func (a *aggregate) finish(total int64) Metric {
 	m.Sessions = len(a.sessions)
 	m.Turns = len(a.turns)
 	m.Projects = len(a.projects)
-	if a.projects["多项目待确认"] {
-		m.Projects--
-	}
 	if a.projects["未分类"] {
 		m.Projects--
 	}
@@ -154,12 +174,24 @@ func groupName(r DeviceEvent, dim string) string {
 	}
 	return r.Project
 }
+
+var anonymousProject = regexp.MustCompile(`^项目 [0-9a-f]{8}$`)
+
+func reportProject(name string) string {
+	if name == "" || name == "多项目待确认" || anonymousProject.MatchString(name) {
+		return "未分类"
+	}
+	return name
+}
+
 func summarize(out *Report, rows []DeviceEvent, q Query) {
 	var unknown int64
+	var selected []DeviceEvent
 	breakdown := map[string]map[string]int64{}
 	totals, rank, trend := map[string]*aggregate{}, map[string]*aggregate{}, map[string]*aggregate{}
 	devices, projects, models, efforts, sources := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, r := range rows {
+		r.Project = reportProject(r.Project)
 		devices[r.Device] = true
 		projects[r.Project] = true
 		models[r.Model] = true
@@ -168,6 +200,18 @@ func summarize(out *Report, rows []DeviceEvent, q Query) {
 		day := dateAt(r.At)
 		if day < q.Start || day > q.End || q.Device != "" && q.Device != r.Device || q.Project != "" && q.Project != r.Project || q.Model != "" && q.Model != r.Model || q.Effort != "" && q.Effort != r.Effort || q.Source != "" && q.Source != r.Source || q.Thread != "" && q.Thread != r.Thread[:16] {
 			continue
+		}
+		selected = append(selected, r)
+		switch r.Tier {
+		case "strict":
+			out.Recovered += r.Usage.Total
+		case "estimate":
+			out.Estimated += r.Usage.Total
+		case "pending":
+			out.Pending += r.Usage.Total
+		}
+		if r.Project != "未分类" {
+			out.Assigned += r.Usage.Total
 		}
 		add(totals, "总览", r)
 		add(rank, groupName(r, q.Group), r)
@@ -189,6 +233,7 @@ func summarize(out *Report, rows []DeviceEvent, q Query) {
 			breakdown[period]["总量"] += r.Usage.Total
 		}
 	}
+	out.ResponseDigest = responseDigest(selected)
 	out.Devices = names(devices)
 	out.Projects = names(projects)
 	out.Models = names(models)
@@ -207,6 +252,12 @@ func summarize(out *Report, rows []DeviceEvent, q Query) {
 	}
 	out.Ranking = []Metric{}
 	out.Trend = []Metric{}
+	if q.Group == "项目排行" {
+		v := rank["未分类"].finish(out.Summary.Total)
+		v.Name = "未分类"
+		out.ProjectBuckets = []Metric{v}
+		delete(rank, "未分类")
+	}
 	for _, a := range rank {
 		out.Ranking = append(out.Ranking, a.finish(out.Summary.Total))
 	}
@@ -229,6 +280,12 @@ func summarize(out *Report, rows []DeviceEvent, q Query) {
 	}
 	value := func(m Metric) int64 {
 		switch q.Sort {
+		case "Mac":
+			return m.Mac
+		case "Windows":
+			return m.Windows
+		case "设备待确认":
+			return m.Unassigned
 		case "输入":
 			return m.Input
 		case "输出":
@@ -246,6 +303,12 @@ func summarize(out *Report, rows []DeviceEvent, q Query) {
 	}
 	sort.Slice(out.Ranking, func(i, j int) bool {
 		a, b := out.Ranking[i], out.Ranking[j]
+		if q.Sort == "名称" {
+			if q.Ascending {
+				return a.Name < b.Name
+			}
+			return a.Name > b.Name
+		}
 		if value(a) == value(b) {
 			return a.Name < b.Name
 		}
@@ -286,18 +349,35 @@ func buildReport(db *database, d Dataset, q Query) Report {
 		return out
 	}
 	q.Account = account
+	until, err := historySetting(db, d, account, q.SetHistory)
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	q.until = until
+	out.HistoryUntil = until
 	if account != "" {
 		out.History = history(d.Observations, q)
 	}
 	// 日期和排行切换仅重算视图，避免反复读写同步目录。
-	signature, _ := json.Marshal([]any{account, q.Sync, q.Directory, q.Name, q.Aliases, digest(q.Secret)})
+	var stamp string
+	if q.UseSynced && !q.Sync && account != "" {
+		_ = db.load("view-stamp:"+account, &stamp)
+	}
+	signature, _ := json.Marshal([]any{account, stamp, until, q.UseSynced, q.Sync, q.Directory, q.Name, q.Aliases, digest(q.Secret)})
 	cache := d.View
 	if cache == nil {
 		cache = &viewCache{}
 	}
 	if cache.Key != string(signature) {
 		cache.Checked = reconcile(d.Rows, account)
-		cache.Data = syncUsage(db, d, cache.Checked, q)
+		var saved SyncResult
+		if !q.Sync && q.UseSynced && account != "" && db.load("latest-project-view:"+account, &saved) == nil && saved.Catalog.Owner == d.Device && saved.Updated != "" {
+			cache.Data = saved
+			cache.Data.Status = "双端快照 " + saved.Updated + " · " + saved.Status
+		} else {
+			cache.Data = syncUsage(db, d, cache.Checked, q)
+		}
 		cache.Key = string(signature)
 	}
 	checked := cache.Checked
@@ -311,6 +391,7 @@ func buildReport(db *database, d Dataset, q Query) Report {
 			continue
 		}
 		assigned, rule := assign(r, q.Aliases)
+		rule = reportProject(rule)
 		out.ProjectStats[rule] += r.Usage.Total
 		if r.Root != "" {
 			label := r.Project
@@ -334,9 +415,53 @@ func buildReport(db *database, d Dataset, q Query) Report {
 		}
 	}
 	synced := cache.Data
+	active := until != "" && synced.HistoryUntil == until
+	if active && len(synced.RecoveredRows) > 0 {
+		synced.Rows = slices.Concat(synced.Rows, synced.RecoveredRows)
+		sort.Slice(synced.Rows, func(i, j int) bool {
+			a, b := synced.Rows[i], synced.Rows[j]
+			return a.At < b.At || a.At == b.At && a.ID < b.ID
+		})
+	}
+	if synced.Catalog.Space != "" {
+		c := synced.Catalog
+		c.Entries = maps.Clone(c.Entries)
+		c.Decisions = maps.Clone(c.Decisions)
+		if q.Edit != nil {
+			if err := c.edit(db, *q.Edit); err != nil {
+				out.Error = err.Error()
+			} else {
+				synced.Status += " · 规则已保存，待下次同步"
+			}
+		}
+		if p, err := prefs(db, c); err == nil {
+			c.overlay(p)
+		}
+		synced.Rows = append([]DeviceEvent(nil), synced.Rows...)
+		out.Catalog = c.resolve(synced.Rows)
+	} else if q.Edit != nil {
+		out.Error = "请先同步项目"
+	}
+	out.HistoryStatus = synced.HistoryStatus
+	out.Anomalies = append([]string(nil), synced.Issues...)
+	out.Anomalies = append(out.Anomalies, checked.Issues...)
+	sort.Strings(out.Anomalies)
+
+	if !active {
+		out.HistoryStatus = "历史恢复未启用"
+		if until != "" {
+			out.HistoryStatus = "等待定时同步生成恢复快照"
+		}
+	}
+	visible := make([]DeviceEvent, 0, len(synced.Rows))
+	for _, r := range synced.Rows {
+		if r.Tier == "" || active && (r.Tier == "strict" || q.Comprehensive && (r.Tier == "estimate" || r.Tier == "pending")) {
+			visible = append(visible, r)
+		}
+	}
 	out.Peers = synced.Devices
 	out.Status = synced.Status
-	summarize(&out, synced.Rows, q)
+	summarize(&out, visible, q)
 	return out
 }
 
@@ -355,6 +480,7 @@ func run() error {
 	if root == "" {
 		root = filepath.Join(home, ".codex")
 	}
+	cacheOnly := len(os.Args) == 2 && os.Args[1] == "--cache-only"
 	if len(os.Args) > 1 && os.Args[1] == "--audit-projects" {
 		if len(os.Args) != 4 {
 			return errors.New("expected start and end dates")
@@ -382,7 +508,11 @@ func run() error {
 			}
 		}
 		if q.Refresh || data.Device == "" {
-			data, err = readLogs(db, root)
+			if cacheOnly {
+				data, err = readCheckpoints(db, root)
+			} else {
+				data, err = readLogs(db, root)
+			}
 			data.View = &viewCache{}
 			if err != nil {
 				return err

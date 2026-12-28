@@ -12,6 +12,22 @@ var copyBlob = syscall.NewLazyDLL("kernel32.dll").NewProc("RtlMoveMemory")
 
 type database struct{ handle uintptr }
 
+func readOnlyDB(path string) (*database, error) {
+	if sqlite.Load() != nil {
+		return nil, errors.New("缺少系统 SQLite")
+	}
+	name, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	db := &database{}
+	rc, _, _ := sqlite.NewProc("sqlite3_open_v2").Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&db.handle)), 1, 0)
+	if rc != 0 {
+		db.close()
+		return nil, errors.New("无法打开用量数据库")
+	}
+	return db, nil
+}
 func openDB(path string) (*database, error) {
 	if sqlite.Load() != nil {
 		return nil, errors.New("缺少系统 SQLite")

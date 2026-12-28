@@ -4,6 +4,7 @@ import Charts
 
 private struct UsageMetric: Decodable, Identifiable {
     let Name, First, Last, Models, Efforts, Devices, ProjectsText: String
+    let Mac, Windows, Unassigned: Int64
     let Total, Input, Output, Cached, Reason, Write, NonCached, Average, PerSession: Int64
     let Sessions, Turns, Responses, Projects: Int
     let Share, HitRate: Double
@@ -22,7 +23,24 @@ private struct UsageSeriesPoint: Decodable, Identifiable {
     var id: String { Period + "|" + Series }
 }
 
+private struct ProjectItem: Decodable, Identifiable {
+    let ID, Name, OS, Method, Group, Display: String
+    let Local, Hidden, Pending, Merged: Bool
+    var id: String { self.ID }
+    var caption: String { (Name.isEmpty ? "未取得名称" : Name) + " · " + self.ID.split(separator: ":").map { String($0.prefix(6)) }.joined(separator: "/") }
+}
+
+private struct ProjectEdit: Encodable, Equatable {
+    let Action, ID, Target, Name: String
+}
+
 private struct UsageReport: Decodable {
+    let Assigned: Int64
+    let Recovered, Estimated, Pending: Int64
+    let HistoryStatus, HistoryUntil, ResponseDigest: String
+    let Anomalies: [String]?
+    let Catalog: [ProjectItem]?
+    let ProjectBuckets: [UsageMetric]?
     let Series: [UsageSeriesPoint]?
     let ProjectStats: [String: Int64]?
     let UnknownShare: Double
@@ -39,7 +57,11 @@ private struct UsageReport: Decodable {
 
 private struct UsageQuery: Encodable, Equatable {
     var Account = "", Device = "", Project = "", Model = "", Effort = "", Source = "", Thread = ""
-    var Group = "项目", Grain = "每日", Sort = "总量", Split = "总量"
+    var UseSynced = true
+    var Comprehensive = false
+    var SetHistory: String?
+    var Edit: ProjectEdit?
+    var Group = "项目排行", Grain = "每日", Sort = "总量", Split = "总量"
     var Ascending = false, Sync = false, Refresh = false
     var Directory = "", Secret = "", Name = UserDefaults.standard.string(forKey: "usageDeviceName") ?? ""
     var Aliases = UserDefaults.standard.dictionary(forKey: "usageAliases") as? [String: String] ?? [:]
@@ -105,6 +127,7 @@ private struct UsageDashboard: View {
     @State private var from = Date()
     @State private var until = Date()
     @State private var showOptions = false
+    @State private var cutoff = ""
     @State private var showHistory = false
     @State private var pending = false
     @State private var failure = ""
@@ -114,8 +137,13 @@ private struct UsageDashboard: View {
     @State private var mappingError = ""
     @State private var alias = ""
     @State private var hovered: String?
-    private let groups = ["项目", "模型", "推理强度", "模型 × 强度", "会话", "任务来源", "设备"]
-    private let periods = ["今日", "昨日", "近 7 天", "本周", "上周", "近 30 天", "本月", "上月", "自定义"]
+    @State private var selectedID = ""
+    @State private var targetID = ""
+    @State private var projectName = ""
+    @State private var showProjects = false
+    @State private var unit = "自动"
+    private let groups = ["项目排行","项目", "模型", "推理强度", "模型 × 强度", "会话", "任务来源", "设备"]
+    private let periods = ["今日", "昨日", "近 7 天", "本周", "上周", "近 30 天", "本月", "上月", "全部", "自定义"]
 
     private func dates() -> (Date, Date) {
         let calendar = usageCalendar
@@ -133,6 +161,7 @@ private struct UsageDashboard: View {
         case "近 30 天": return (days(-29), now)
         case "本月": return (first, now)
         case "上月": return (calendar.date(byAdding: .month, value: -1, to: first)!, days(-1, first))
+        case "全部": return (Date(timeIntervalSince1970: 0),now)
         case "自定义": return (from, until)
         default: return (days(-6), now)
         }
@@ -164,10 +193,18 @@ private struct UsageDashboard: View {
                     DatePicker("到", selection: $until, displayedComponents: .date)
                 }
                 picker("选择账号", $query.Account, report?.Accounts)
+                Picker("口径", selection: $query.Comprehensive) {
+                    Text("严格统计").tag(false)
+                    Text("综合统计").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 180)
+                .onChange(of: query.Comprehensive) { _, _ in
+                    query.Thread = ""
+                    if query.Group == "回合" { query.Group = "会话" }
+                }
                 Spacer()
                 if pending { ProgressView().controlSize(.small) }
                 Button("额度历史") { showHistory = true }
-                Button("同步与设置") { showOptions = true }
+                Button("同步与设置") { cutoff = report?.HistoryUntil ?? ""; showOptions = true }
                 Button("刷新") { revision += 1 }.disabled(pending)
             }
             HStack {
@@ -178,7 +215,7 @@ private struct UsageDashboard: View {
                 picker("全部来源", $query.Source, report?.Sources)
                 Button("重置") {
                     query.Device = ""; query.Model = ""; query.Project = ""; query.Effort = ""
-                    query.Source = ""; query.Thread = ""; query.Group = "项目"; range = "近 7 天"
+                    query.Source = ""; query.Thread = ""; query.Group = "项目排行"; range = "近 7 天"
                 }
             }
         }
@@ -226,6 +263,121 @@ private struct UsageDashboard: View {
         }
     }
 
+    private func units(_ n: Int64) -> String {
+        if unit == "Token" { return n.formatted() }
+        if unit == "亿" || (unit == "自动" && n >= 100_000_000) { return String(format: "%.2f 亿", Double(n)/1e8) }
+        if unit == "万" || (unit == "自动" && n >= 10_000) { return String(format: "%.2f 万", Double(n)/1e4) }
+        return n.formatted()
+    }
+
+    private func projectHeader(_ title: String, _ sort: String) -> some View {
+        Button(title + (query.Sort == sort ? (query.Ascending ? " ↑" : " ↓") : "")) {
+            query.Ascending = query.Sort == sort ? !query.Ascending : sort == "名称"
+            query.Sort = sort
+        }.buttonStyle(.plain).frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func projectRow(_ r: UsageMetric, _ label: String, drill: Bool = false) -> some View {
+        HStack {
+            if drill {
+                Button(label) { query.Project = r.Name; query.Group = "会话"; query.Sort = "总量" }
+                    .buttonStyle(.link).lineLimit(1).help(r.Name).frame(width: 245, alignment: .leading)
+            } else { Text(label).frame(width: 245, alignment: .leading) }
+            ForEach([r.Mac,r.Windows,r.Unassigned,r.Total].indices, id: \.self) { i in
+                let n = [r.Mac,r.Windows,r.Unassigned,r.Total][i]
+                Text(units(n)).help(n.formatted()).frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            Text(String(format: "%.2f%%", drill ? r.Share : (r.Total > 0 ? 100.0 : 0.0)))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }.monospacedDigit()
+    }
+
+    private func projects(_ r: UsageReport) -> some View {
+        VStack(spacing: 5) {
+            HStack {
+                let rate = r.Summary.Total > 0 ? Double(r.Assigned) / Double(r.Summary.Total) * 100 : 0
+                Text("已归属 \(units(r.Assigned))　覆盖率 \(String(format: "%.2f%%",rate))　活跃项目 \(r.Summary.Projects)").bold()
+                Spacer()
+                Picker("单位", selection: $unit) {
+                    ForEach(["自动","Token","万","亿"], id: \.self) { Text($0) }
+                }.frame(width: 130)
+                Button("项目管理") { showProjects = true }
+            }
+            HStack {
+                Button("排名　项目") { query.Ascending = query.Sort == "名称" ? !query.Ascending : true; query.Sort = "名称" }
+                    .buttonStyle(.plain).frame(width: 245, alignment: .leading)
+                projectHeader("Mac","Mac")
+                projectHeader("Windows","Windows")
+                projectHeader("设备待确认","设备待确认")
+                projectHeader("合计","总量")
+                projectHeader("占比","总量")
+            }.foregroundStyle(.secondary)
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 7) {
+                    ForEach(Array((r.Ranking ?? []).enumerated()), id: \.element.id) { i,item in
+                        projectRow(item, "\(i+1)　\(item.Name)", drill: true)
+                    }
+                }
+            }.frame(minHeight: 95)
+            Divider()
+            ForEach(r.ProjectBuckets ?? []) { item in projectRow(item,item.Name,drill: true) }
+            projectRow(r.Summary,"总计").bold()
+        }
+    }
+
+    private func editProject(_ action: String) {
+        let operation = ProjectEdit(Action:action, ID:selectedID, Target:targetID, Name:projectName)
+        Task { await update(false, edit: operation) }
+    }
+
+    private var manager: some View {
+        let items = report?.Catalog ?? []
+        let selected = items.first { $0.ID == selectedID }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("项目管理").font(.title2.bold())
+            Text("仓库或统一别名相同会自动合并。同名但标识不同需手动确认。").foregroundStyle(.secondary)
+            if items.isEmpty { Text("等待首次双端同步。可在同步与设置中启用同步，或等待已有定时任务运行后刷新。") }
+            List(items, selection: Binding<String?>(get: { selectedID }, set: { selectedID = $0 ?? "" })) { item in
+                HStack {
+                    Text(item.OS).frame(width: 75,alignment: .leading)
+                    Text(item.caption)
+                    Spacer()
+                    Text(item.Method)
+                    if item.Hidden { Text("仅本机") }
+                    if item.Pending { Text("同名待确认").foregroundStyle(.orange) }
+                    if item.Merged { Text("已合并").foregroundStyle(.green) }
+                }.tag(item.ID)
+            }.frame(minHeight: 180)
+            .onChange(of: selectedID) { _, _ in projectName = ""; targetID = "" }
+            if let item = selected {
+                Text("排行显示　\(item.Display)").bold()
+                HStack {
+                    Picker("合并到", selection: $targetID) {
+                        Text("选择另一个项目").tag("")
+                        ForEach(items.filter { $0.Group != item.Group }) { other in
+                            Text(other.OS + " · " + other.caption).tag(other.ID)
+                        }
+                    }
+                    Button("确认合并") { editProject("merge"); targetID = "" }
+                        .disabled(!items.contains { $0.ID == targetID && $0.Group != item.Group })
+                    Button("拆出所选项目") { editProject("split") }.disabled(!item.Merged)
+                }
+                if item.Local {
+                    HStack {
+                        TextField("本机显示名，留空恢复默认",text:$projectName)
+                        Button("保存简称") { editProject("name") }
+                        Button(item.Hidden ? "恢复名称同步" : "停止同步此名称") { editProject(item.Hidden ? "show" : "hide") }
+                    }
+                }
+            }
+            Text("操作只改变项目展示。保存后由下次同步发送，隐藏名称不会撤回已同步的历史副本。").font(.caption)
+            Text(failure.isEmpty ? (report?.Status ?? "") : failure).font(.caption)
+            HStack { Spacer(); Button("完成") { showProjects = false } }
+        }.padding(20).frame(width: 715, height: 530).disabled(pending)
+    }
+
+
     private func ranking(_ rows: [UsageMetric]) -> some View {
         VStack(alignment: .leading) {
             HStack {
@@ -242,11 +394,14 @@ private struct UsageDashboard: View {
                         ForEach([10, 20, 50, 0], id: \.self) { n in Text(n == 0 ? "全部" : "Top \(n)").tag(n) }
                     }.frame(width: 120)
                 }
+                if query.Group != "项目排行" {
                 Picker("排序", selection: $query.Sort) {
                     ForEach(["总量", "输入", "输出", "推理", "回合", "会话", "每回合"], id: \.self) { Text($0) }
                 }.frame(width: 130)
                 Button(query.Ascending ? "↑" : "↓") { query.Ascending.toggle() }
+                }
             }
+            if query.Group == "项目排行", let report { projects(report) } else {
             Table(rows) {
                 TableColumn(query.Group) { r in
                     if query.Group == "项目" || query.Group == "会话" {
@@ -269,6 +424,7 @@ private struct UsageDashboard: View {
                     Text(value).help(value)
                 }.width(min: 300)
             }.frame(minHeight: 170)
+            }
         }
     }
 
@@ -278,9 +434,11 @@ private struct UsageDashboard: View {
             if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
             if let report {
                 cards(report.Summary)
+                Text("\(report.HistoryStatus)　严格恢复 \(units(report.Recovered))　历史估算 \(units(report.Estimated))　Windows 待验收 \(units(report.Pending))　异常标识 \(report.Anomalies?.count ?? 0)")
+                    .font(.caption).foregroundStyle(.secondary)
                 if report.Summary.Responses == 0 {
                     Text(report.Note).foregroundStyle(.secondary)
-                } else { trend(report.Trend ?? []) }
+                } else if query.Group != "项目排行" { trend(report.Trend ?? []) }
                 ranking(report.Ranking ?? [])
                 Text("\(report.Status)　北京时间 · \(report.Updated)　覆盖 \(report.Coverage)　异常文件 \(report.Bad)　待核对回合 \(report.Gaps)")
                     .font(.caption).foregroundStyle(.secondary)
@@ -289,16 +447,17 @@ private struct UsageDashboard: View {
         .padding(18).frame(minWidth: 950, minHeight: 730)
         .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.timeZone, usageCalendar.timeZone)
-        .task(id: query.Sync) {
-            while query.Sync && !Task.isCancelled {
+        .task(id: [query.Sync, query.UseSynced]) {
+            while (query.Sync || query.UseSynced) && !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(900)) } catch { return }
-                if !pending { await update(true) }
+                if !pending { await update(query.Sync) }
             }
         }
         .onChange(of: query.Account) { _, _ in
-            query.Sync = false; query.Secret = ""; query.Thread = ""; query.Group = "项目"
+            query.Sync = false; query.Secret = ""; query.Thread = ""; query.Group = "项目排行"
             query.Project = ""; query.Device = ""; query.Model = ""; query.Source = ""; query.Effort = ""
         }
+        .sheet(isPresented: $showProjects) { manager }
         .sheet(isPresented: $showOptions) { settings }
         .sheet(isPresented: $showHistory) {
             VStack(alignment: .leading, spacing: 12) {
@@ -318,20 +477,29 @@ private struct UsageDashboard: View {
         .onChange(of: revision) { _, _ in Task { await update(true) } }
     }
 
-    @MainActor private func update(_ refresh: Bool) async {
+    @MainActor private func update(_ refresh: Bool, edit: ProjectEdit? = nil, history: String? = nil) async {
         var value = request
         guard value.Start <= value.End else { pending = false; report = nil; failure = "起始日期晚于结束日期"; return }
         pending = true
         do {
             try await Task.sleep(for: .milliseconds(180))
+            value.Edit = edit
+            value.SetHistory = history
             value.Refresh = refresh
             let result = try await worker.load(value)
             guard !Task.isCancelled else { return }
             value.Refresh = false
+            value.Edit = nil
+            value.SetHistory = nil
             if value == request {
                 report = result
                 failure = result.Error
                 if query.Account.isEmpty { query.Account = result.Account }
+                if !query.Project.isEmpty, let names = result.Projects, !names.contains(query.Project) { query.Project = "" }
+                if !query.Model.isEmpty, let names = result.Models, !names.contains(query.Model) { query.Model = "" }
+                if !query.Device.isEmpty, let names = result.Devices, !names.contains(query.Device) { query.Device = "" }
+                if !query.Effort.isEmpty, let names = result.Efforts, !names.contains(query.Effort) { query.Effort = "" }
+                if !query.Source.isEmpty, let names = result.Sources, !names.contains(query.Source) { query.Source = "" }
             }
         } catch is CancellationError { return }
         catch { failure = "无法读取用量，请关闭窗口后重试。" }
@@ -339,15 +507,37 @@ private struct UsageDashboard: View {
     }
 
     private var settings: some View {
+        ScrollView {
         Form {
+            Text("历史恢复 · 单账号").font(.headline)
+            Text("两端填写相同的北京时间截止点。确认后，已启用的同步会发布独立脱敏恢复分片。综合统计含估算及待验收记录。").font(.caption)
+            TextField("截止点", text: $cutoff, prompt: Text("yyyy-MM-dd HH:mm:ss.SSS"))
+            HStack {
+                Button("确认历史为同一账号并启用") { Task { await update(false, history: cutoff) } }
+                    .disabled(pending || cutoff.isEmpty || query.Account.isEmpty || query.Account == "归属不明")
+                Button("停用本机恢复") { Task { await update(false, history: "") } }.disabled(pending)
+            }
+            if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
+            if let r = report {
+                Text("\(r.HistoryStatus)　\(r.HistoryUntil)").font(.caption)
+                Text("当前筛选响应集合 SHA-256").font(.caption)
+                Text(r.ResponseDigest).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                if let ids = r.Anomalies, !ids.isEmpty {
+                    DisclosureGroup("全期异常及暂缓标识（\(ids.count)）") {
+                        Text(ids.joined(separator: "\n")).font(.caption).textSelection(.enabled)
+                    }
+                }
+            }
+            Divider()
             if let r = report {
                 Text("未知来源占比 " + (r.Summary.Total > 0 ? String(format: "%.1f%%", r.UnknownShare) : "--"))
                 Text("日志 \(r.Files)　更新 \(r.Changed)　异常 \(r.Bad)　未完成 \(r.Partial)　跳过 \(r.Skipped)")
                 Text("归属不明记录 \(r.Unknown)　冲突 \(r.Conflicts)　全期历史推断 \(r.Legacy.formatted()) Token（另列）")
                 ForEach((r.Peers ?? [:]).keys.sorted(), id: \.self) { key in Text("\(key)　\(r.Peers?[key] ?? "")") }
             }
+            Toggle("窗口同步关闭时使用最近双端快照", isOn: $query.UseSynced)
             TextField("本机名称", text: $query.Name)
-            Text("项目归属 · 本机所选日期，按 Token 统计").font(.headline)
+            Text("项目归属 · 本机所选日期的原始计量").font(.headline)
             if let stats = report?.ProjectStats {
                 Text(stats.keys.sorted().map { "\($0) \((stats[$0] ?? 0).formatted())" }.joined(separator: "　"))
                     .fixedSize(horizontal: false, vertical: true)
@@ -392,7 +582,8 @@ private struct UsageDashboard: View {
             Toggle("启用脱敏同步", isOn: $query.Sync)
                 .disabled(!query.Sync && (query.Directory.isEmpty || query.Secret.count != 64 || query.Account.isEmpty || query.Account == "归属不明"))
             Button("完成") { UserDefaults.standard.set(query.Name, forKey: "usageDeviceName"); showOptions = false }.keyboardShortcut(.defaultAction)
-        }.padding(24).frame(width: 580)
+        }.padding(24)
+        }.frame(width: 620, height: 620)
     }
 }
 

@@ -24,6 +24,9 @@ func (m Manifest) signature(key string) string {
 	return sign(key, string(raw))
 }
 func readManifest(path, key, space, device string) (Manifest, error) {
+	return readIndex(path, key, space, device, false)
+}
+func readIndex(path, key, space, device string, allowEmpty bool) (Manifest, error) {
 	var m Manifest
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -36,7 +39,7 @@ func readManifest(path, key, space, device string) (Manifest, error) {
 	if err != nil {
 		return m, err
 	}
-	if json.Unmarshal(raw, &m) != nil || m.Schema != 1 || m.Space != space || m.Device != device || len(m.Days) == 0 || !hmac.Equal([]byte(m.Signature), []byte(m.signature(key))) {
+	if json.Unmarshal(raw, &m) != nil || m.Schema != 1 || m.Space != space || m.Device != device || (!allowEmpty && len(m.Days) == 0) || !hmac.Equal([]byte(m.Signature), []byte(m.signature(key))) {
 		return m, errors.New("设备清单校验失败")
 	}
 	for day, sig := range m.Days {

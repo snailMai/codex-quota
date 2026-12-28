@@ -49,12 +49,12 @@ func TestProjectIncremental(t *testing.T) {
 	save(t, path, log+toolLine("tools.apply_patch(\n*** Update File: notes/a.txt\n)"))
 	d = load(t, db, root)
 	r = buildReport(db, d, q)
-	if r.Ranking[0].Name != "多项目待确认" || counts(baseline.Summary) != counts(r.Summary) {
+	if r.Ranking[0].Name != "未分类" || counts(baseline.Summary) != counts(r.Summary) {
 		t.Fatal("ambiguous")
 	}
 	row := d.Rows[0]
 	q.Aliases = map[string]string{row.Root: "folder", sessionRule(row): "session", turnRule(row): "turn"}
-	for _, pair := range [][2]string{{"turn", turnRule(row)}, {"session", sessionRule(row)}, {"folder", row.Root}, {"多项目待确认", ""}} {
+	for _, pair := range [][2]string{{"turn", turnRule(row)}, {"session", sessionRule(row)}, {"folder", row.Root}, {"未分类", ""}} {
 		got := buildReport(db, d, q)
 		if got.Ranking[0].Name != pair[0] || counts(got.Summary) != counts(r.Summary) {
 			t.Fatal(pair)

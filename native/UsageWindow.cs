@@ -16,7 +16,7 @@ internal sealed class UsageWindow : Form
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
     readonly FlowLayoutPanel filters = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
     readonly FlowLayoutPanel options = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Visible = false };
-    readonly Label summary = new Label { Dock = DockStyle.Top, Height = 76, Padding = new Padding(8) };
+    readonly Label summary = new Label { Dock = DockStyle.Top, Height = 98, Padding = new Padding(8) };
     readonly Label status = new Label { Dock = DockStyle.Bottom, Height = 52, Padding = new Padding(6) };
     readonly DataGridView table = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true,
         AllowUserToAddRows = false, RowHeadersVisible = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.DisplayedCells };
@@ -36,10 +36,102 @@ internal sealed class UsageWindow : Form
     readonly string config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Codex Quota", "Usage", "aliases.json");
     readonly Dictionary<string, string> rootIds = new Dictionary<string, string>();
-    string directory = "", thread = "";
+    string directory = "", thread = "", setHistory, auditText = "", activeCutoff = "";
+    readonly TextBox cutoff = new TextBox { Width = 190 };
     bool applying, refreshing = true, busy, queued, ascending;
     Process worker;
     System.Collections.IEnumerable history;
+
+    readonly CheckBox snapshot = new CheckBox { Text = "使用最近双端快照", AutoSize = true, Checked = true };
+    readonly DataGridView projects = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true,
+        RowHeadersVisible = false, AllowUserToAddRows = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill };
+    Map[] catalog = new Map[0];
+    Map edit;
+
+    string ProjectNumber(object value)
+    {
+        long n = Convert.ToInt64(value);
+        string unit = choices["Unit"].Text;
+        if (unit == "亿" || (unit == "自动" && n >= 100000000)) return (n / 1e8).ToString("F2") + " 亿";
+        if (unit == "万" || (unit == "自动" && n >= 10000)) return (n / 1e4).ToString("F2") + " 万";
+        return n.ToString("N0");
+    }
+
+    void ProjectRow(Map row, string name, string rank, string percent)
+    {
+        string[] fields = { "Mac", "Windows", "Unassigned", "Total" };
+        int i = projects.Rows.Add(rank, name, ProjectNumber(row["Mac"]), ProjectNumber(row["Windows"]),
+            ProjectNumber(row["Unassigned"]), ProjectNumber(row["Total"]), percent);
+        for (int j = 0; j < fields.Length; j++)
+            projects.Rows[i].Cells[j+2].ToolTipText = Convert.ToInt64(row[fields[j]]).ToString("N0");
+        if (rank == "") projects.Rows[i].DefaultCellStyle.ForeColor = Color.SteelBlue;
+    }
+
+    void ProjectTable(Map r, Map summaryRow)
+    {
+        catalog = ((System.Collections.IEnumerable)r["Catalog"] ?? new object[0]).Cast<Map>().ToArray();
+        bool show = choices["Group"].Text == "项目排行";
+        projects.Visible = show;
+        table.Visible = chart.Visible = !show;
+        if (!show) return;
+        double total = Convert.ToDouble(summaryRow["Total"]);
+        double coverage = total > 0 ? 100 * Convert.ToDouble(r["Assigned"]) / total : 0;
+        summary.Text += String.Format("    已归属 {0}    覆盖率 {1:F2}%", ProjectNumber(r["Assigned"]), coverage);
+        projects.Rows.Clear();
+        int index = 0;
+        foreach (Map row in (System.Collections.IEnumerable)r["Ranking"] ?? new object[0])
+            ProjectRow(row, (string)row["Name"], (++index).ToString(), Convert.ToDouble(row["Share"]).ToString("F2")+"%");
+        foreach (Map row in (System.Collections.IEnumerable)r["ProjectBuckets"] ?? new object[0])
+            ProjectRow(row, (string)row["Name"], "", Convert.ToDouble(row["Share"]).ToString("F2")+"%");
+        ProjectRow(summaryRow,"总计","",total > 0 ? "100%" : "0%");
+    }
+
+    void ManageProjects()
+    {
+        if (busy || catalog.Length == 0) { MessageBox.Show("等待首次同步完成后刷新，再管理项目。"); return; }
+        var items = catalog;
+        using (var view = new Form { Text="项目管理", Width=800, Height=520, StartPosition=FormStartPosition.CenterParent }) {
+            var list = new ListBox { Dock=DockStyle.Fill, HorizontalScrollbar=true };
+            var actions = new FlowLayoutPanel { Dock=DockStyle.Bottom, AutoSize=true };
+            var target = new ComboBox { Width=310, DropDownStyle=ComboBoxStyle.DropDownList };
+            var name = new TextBox { Width=210 };
+            foreach (var item in items) {
+                var id = (string)item["ID"];
+                var text = item["OS"]+" · "+item["Name"]+" · "+id.Substring(0,6)+"/"+id.Substring(27,6);
+                list.Items.Add(text+"    "+item["Method"]+" → "+item["Display"]+
+                    ((bool)item["Pending"] ? "  同名待确认" : "")+((bool)item["Merged"] ? "  已合并" : "")+
+                    ((bool)item["Hidden"] ? "  仅本机" : ""));
+                target.Items.Add(text);
+            }
+            list.SelectedIndexChanged += delegate { target.SelectedIndex=-1; name.Clear(); };
+            Action<string> apply = delegate(string action) {
+                if (list.SelectedIndex < 0) return;
+                var item = items[list.SelectedIndex];
+                if (action == "merge" && (target.SelectedIndex < 0 || Equals(items[target.SelectedIndex]["Group"],item["Group"]))) {
+                    MessageBox.Show("请选择不同项目作为合并目标。"); return;
+                }
+                if (action=="split" && !(bool)item["Merged"]) { MessageBox.Show("该项目尚未合并。"); return; }
+                if (action!="merge" && action!="split" && !(bool)item["Local"]) { MessageBox.Show("请在来源设备修改名称与同步权限。"); return; }
+                edit = new Map { {"ID",item["ID"]},{"Action",action},{"Name",name.Text},
+                    {"Target",target.SelectedIndex<0 ? "" : items[target.SelectedIndex]["ID"]} };
+                view.Close();
+            };
+            actions.Controls.Add(new Label { Text="先选择来源项目，再选择合并目标。名称仅由来源设备设置，清空可恢复。规则在下次同步传递。", AutoSize=true });
+            actions.SetFlowBreak(actions.Controls[0],true);
+            actions.Controls.Add(target);
+            AddButton(actions,"确认合并",delegate { apply("merge"); });
+            AddButton(actions,"拆出所选项目",delegate { apply("split"); });
+            actions.SetFlowBreak(actions.Controls[actions.Controls.Count-1],true);
+            actions.Controls.Add(name);
+            AddButton(actions,"保存简称",delegate { apply("name"); });
+            AddButton(actions,"停止名称同步",delegate { apply("hide"); });
+            AddButton(actions,"恢复名称同步",delegate { apply("show"); });
+            view.Controls.Add(list); view.Controls.Add(actions);
+            view.ShowDialog(this);
+            if (edit != null) { choices["Project"].SelectedIndex=0; Schedule(); }
+        }
+    }
+
 
     [STAThread]
     static void Main()
@@ -60,7 +152,16 @@ internal sealed class UsageWindow : Form
         choices[key] = box;
         box.SelectedIndexChanged += delegate {
             if (applying) return;
+            if (key == "Mode") {
+                bool turn = thread != "";
+                applying = true;
+                if (turn) choices["Group"].SelectedIndex = 0;
+                thread = "";
+                applying = false;
+            }
             if (key == "Account") {
+                setHistory = null;
+                cutoff.Clear();
                 sync.Checked = false;
                 secret.Clear();
                 ResetFilters();
@@ -96,26 +197,45 @@ internal sealed class UsageWindow : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = SystemFonts.MessageBoxFont;
         Padding = new Padding(12);
-        AddChoice("Range", "近 7 天", "今日", "昨日", "本周", "上周", "近 30 天", "本月", "上月", "自定义");
+        AddChoice("Range", "近 7 天", "今日", "昨日", "本周", "上周", "近 30 天", "本月", "上月", "全部", "自定义");
         filters.Controls.AddRange(new Control[] { start, end });
         start.ValueChanged += delegate { Schedule(); };
         end.ValueChanged += delegate { Schedule(); };
         AddChoice("Account", "选择账号");
+        AddChoice("Mode", "严格统计", "综合统计");
         AddChoice("Device", "全部设备");
         AddChoice("Project", "全部项目");
         AddChoice("Model", "全部模型");
         AddChoice("Effort", "全部强度");
         AddChoice("Source", "全部来源");
-        AddChoice("Group", "项目", "模型", "推理强度", "模型 × 强度", "会话", "任务来源", "设备");
+        AddChoice("Group", "项目排行", "项目", "模型", "推理强度", "模型 × 强度", "会话", "任务来源", "设备");
         AddChoice("Split", "总量", "设备", "输入与输出", "模型", "任务来源");
         AddChoice("Grain", "每日", "每小时", "每周", "每月");
         AddChoice("Limit", "Top 10", "Top 20", "Top 50", "全部");
-        AddChoice("Sort", "总量", "输入", "输出", "推理", "回合", "会话", "每回合");
+        AddChoice("Unit","自动","Token","万","亿");
+        AddChoice("Sort", "总量", "Mac", "Windows", "设备待确认", "名称", "输入", "输出", "推理", "回合", "会话", "每回合");
         AddButton(filters, "切换明暗", ToggleTheme);
         AddButton(filters, "反向排序", delegate { ascending = !ascending; Schedule(); });
         AddButton(filters, "重置", ResetFilters);
         AddButton(filters, "刷新", delegate { refreshing = true; Schedule(); });
         AddButton(filters, "额度历史", ShowHistory);
+        AddButton(filters, "项目管理", ManageProjects);
+        options.Controls.Add(snapshot);
+        options.Controls.Add(new Label { AutoSize = true, Text = "恢复截止点（北京时间 yyyy-MM-dd HH:mm:ss.SSS）" });
+        options.Controls.Add(cutoff);
+        AddButton(options, "确认单账号并启用恢复", delegate {
+            if (busy || choices["Account"].SelectedIndex < 1 || choices["Account"].Text == "归属不明" || cutoff.Text.Trim() == "") return;
+            if (MessageBox.Show("确认所有历史均属当前账号？两端截止点须一致。现有同步会发布独立脱敏恢复分片。", "历史恢复", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
+            setHistory = cutoff.Text.Trim(); Schedule();
+        });
+        AddButton(options, "停用本机恢复", delegate { setHistory = ""; Schedule(); });
+        AddButton(options, "响应集合校验", delegate {
+            using (var dialog = new Form { Width = 720, Height = 480, Text = "响应集合与异常标识" }) {
+                dialog.Controls.Add(new TextBox { Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = auditText });
+                dialog.ShowDialog(this);
+            }
+        });
+        snapshot.CheckedChanged += delegate { syncTimer.Enabled = sync.Checked || snapshot.Checked; Schedule(); };
         AddButton(filters, "同步与设置", delegate { options.Visible = !options.Visible; });
         deviceName.Leave += delegate { Schedule(); };
         if (File.Exists(config)) {
@@ -173,7 +293,7 @@ internal sealed class UsageWindow : Form
                 return;
             }
             secret.Enabled = !sync.Checked;
-            syncTimer.Enabled = sync.Checked;
+            syncTimer.Enabled = sync.Checked || snapshot.Checked;
             Schedule();
         };
         chart.ChartAreas.Add("Usage");
@@ -191,8 +311,28 @@ internal sealed class UsageWindow : Form
                 Schedule();
             }
         };
-        Controls.AddRange(new Control[] { table, chart, summary, options, filters, status });
-        syncTimer.Tick += delegate { refreshing = true; Schedule(); };
+        foreach (string col in new[] { "排名", "项目", "Mac", "Windows", "设备待确认", "合计", "占比" }) {
+            int i = projects.Columns.Add(col,col);
+            projects.Columns[i].SortMode = DataGridViewColumnSortMode.Programmatic;
+            projects.Columns[i].FillWeight = i == 0 ? 45 : i == 1 ? 185 : 100;
+            if (i > 1) projects.Columns[i].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+        }
+        projects.ColumnHeaderMouseClick += delegate(object sender, DataGridViewCellMouseEventArgs e) {
+            if (e.ColumnIndex < 0) return;
+            string field = new[] { "总量","名称","Mac","Windows","设备待确认","总量","总量" }[e.ColumnIndex];
+            ascending = choices["Sort"].Text == field ? !ascending : field=="名称";
+            choices["Sort"].SelectedItem = field;
+            Schedule();
+        };
+        projects.CellDoubleClick += delegate(object sender, DataGridViewCellEventArgs e) {
+            if (e.RowIndex < 0 || e.RowIndex >= projects.Rows.Count-1) return;
+            choices["Project"].SelectedItem = projects.Rows[e.RowIndex].Cells[1].Value;
+            choices["Sort"].SelectedIndex = 0;
+            choices["Group"].SelectedItem = "会话";
+        };
+        Controls.AddRange(new Control[] { projects, table, chart, summary, options, filters, status });
+        syncTimer.Tick += delegate { if (sync.Checked) refreshing = true; Schedule(); };
+        syncTimer.Enabled = snapshot.Checked;
         debounce.Tick += delegate { debounce.Stop(); Request(); };
         Shown += delegate { Schedule(); };
         FormClosed += delegate {
@@ -219,6 +359,7 @@ internal sealed class UsageWindow : Form
             Button button = item as Button;
             if (button != null) button.FlatStyle = FlatStyle.Flat;
         }
+        projects.BackgroundColor = surface; projects.DefaultCellStyle.BackColor = surface; projects.DefaultCellStyle.ForeColor = ink;
         table.BackgroundColor = surface;
         table.DefaultCellStyle.BackColor = surface;
         table.DefaultCellStyle.ForeColor = ink;
@@ -255,6 +396,7 @@ internal sealed class UsageWindow : Form
             case "近 30 天": a = now.AddDays(-29); break;
             case "本月": a = month; break;
             case "上月": a = month.AddMonths(-1); b = month.AddDays(-1); break;
+            case "全部": a = new DateTime(1970,1,1); break;
             case "自定义": a = start.Value.Date; b = end.Value.Date; break;
         }
         var q = new Map();
@@ -276,6 +418,10 @@ internal sealed class UsageWindow : Form
         q["Directory"] = directory;
         q["Name"] = deviceName.Text;
         q["Aliases"] = aliases;
+        q["UseSynced"] = snapshot.Checked;
+        q["Comprehensive"] = choices["Mode"].SelectedIndex == 1;
+        if (setHistory != null) { q["SetHistory"] = setHistory; setHistory = null; }
+        if (edit != null) { q["Edit"] = edit; edit = null; }
         return q;
     }
 
@@ -338,16 +484,18 @@ internal sealed class UsageWindow : Form
     {
         if ((string)r["Error"] != "") { status.Text = (string)r["Error"]; return; }
         applying = true;
+        bool unavailable = false;
         foreach (string key in new[] { "Device", "Account", "Project", "Model", "Effort", "Source" }) {
             var box = choices[key];
             string value = key == "Account" ? (string)r["Account"] : box.Text;
             while (box.Items.Count > 1) box.Items.RemoveAt(box.Items.Count - 1);
             foreach (object item in (System.Collections.IEnumerable)r[key + "s"] ?? new object[0]) box.Items.Add(item);
+            if (key != "Account" && !box.Items.Contains(value)) unavailable = true;
             box.SelectedIndex = Math.Max(0, box.Items.IndexOf(value));
         }
         object stats;
         projectStats.Text = r.TryGetValue("ProjectStats", out stats) && stats is Map
-            ? "所选日期本机 Token  " + String.Join("  ", ((Map)stats).Select(x => x.Key + " " + Number(x.Value)))
+            ? "所选日期本机原始 Token  " + String.Join("  ", ((Map)stats).Select(x => x.Key + " " + Number(x.Value)))
             : "";
         string oldRoot = roots.Text;
         roots.Items.Clear();
@@ -358,13 +506,22 @@ internal sealed class UsageWindow : Form
         }
         roots.SelectedItem = oldRoot;
         applying = false;
+        if (unavailable) { Schedule(); return; }
         history = (System.Collections.IEnumerable)r["History"];
+        if (cutoff.Text == activeCutoff || cutoff.Text == "") cutoff.Text = (string)r["HistoryUntil"];
+        activeCutoff = (string)r["HistoryUntil"];
+        var issues = ((System.Collections.IEnumerable)r["Anomalies"] ?? new object[0]).Cast<string>().ToArray();
+        auditText = "恢复截止点 " + activeCutoff + "\r\n当前筛选响应集合 SHA-256\r\n" + r["ResponseDigest"] +
+            "\r\n全期异常及暂缓标识 " + issues.Length + "\r\n" + String.Join("\r\n", issues);
         Map m = (Map)r["Summary"];
         double rate = Convert.ToDouble(m["HitRate"]);
         summary.Text = String.Format("总 Token {0:N0}    输入 {1}    输出 {2}    推理 {3}    缓存输入 {4}    命中率 {5}\n会话 {6}    回合 {7}    响应 {8}    项目 {9}    每回合 {10}    每会话 {11}    非缓存输入 {12}    缓存写入 {13}",
             m["Total"], Number(m["Input"]), Number(m["Output"]), Number(m["Reason"]), Number(m["Cached"]),
             rate < 0 ? "--" : rate.ToString("F1") + "%", m["Sessions"], m["Turns"], m["Responses"], m["Projects"],
             Number(m["Average"]), Number(m["PerSession"]), Number(m["NonCached"]), Number(m["Write"]));
+        summary.Text += String.Format("\n{0}    严格恢复 {1:N0}    历史估算 {2:N0}    Windows 待验收 {3:N0}    异常标识 {4}",
+            r["HistoryStatus"], r["Recovered"], r["Estimated"], r["Pending"], issues.Length);
+        ProjectTable(r,m);
         chart.Series.Clear();
         var points = ((System.Collections.IEnumerable)r["Series"] ?? new object[0]).Cast<Map>().ToList();
         var periods = points.Select(x => (string)x["Period"]).Distinct().ToList();

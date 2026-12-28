@@ -13,6 +13,16 @@ import (
 
 type database struct{ handle *C.sqlite3 }
 
+func readOnlyDB(path string) (*database, error) {
+	name := C.CString(path)
+	defer C.free(unsafe.Pointer(name))
+	db := &database{}
+	if C.sqlite3_open_v2(name, &db.handle, C.SQLITE_OPEN_READONLY, nil) != 0 {
+		db.close()
+		return nil, errors.New("无法打开用量数据库")
+	}
+	return db, nil
+}
 func openDB(path string) (*database, error) {
 	name := C.CString(path)
 	defer C.free(unsafe.Pointer(name))
